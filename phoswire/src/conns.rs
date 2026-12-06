@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Rule;
 use crate::procs;
 
+const STATE_ESTABLISHED: u8 = 0x01;
 const STATE_LISTEN: u8 = 0x0a;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +96,38 @@ pub fn internet_socket_inodes() -> HashSet<u64> {
         );
     }
     out
+}
+
+/// Sockets (by inode) that can receive something unsolicited, and so are
+/// subject to inbound filtering: listening TCP sockets, and UDP sockets not
+/// connected to a peer.
+pub fn inbound_capable_inodes() -> HashSet<u64> {
+    let mut out = HashSet::new();
+    for (file, v6, udp) in
+        [("/proc/net/tcp", false, false), ("/proc/net/tcp6", true, false), ("/proc/net/udp", false, true), ("/proc/net/udp6", true, true)]
+    {
+        let Ok(text) = fs::read_to_string(file) else { continue };
+        out.extend(
+            parse_table(&text, v6)
+                .into_iter()
+                .filter(|(_, s)| if udp { s.state != STATE_ESTABLISHED } else { s.state == STATE_LISTEN })
+                .map(|(inode, _)| inode),
+        );
+    }
+    out
+}
+
+/// A process's open sockets: (file descriptor number, socket inode).
+pub fn socket_fds(pid: u32) -> Vec<(i32, u64)> {
+    let Ok(dir) = fs::read_dir(format!("/proc/{pid}/fd")) else { return Vec::new() };
+    dir.flatten()
+        .filter_map(|e| {
+            let fd = e.file_name().to_str()?.parse().ok()?;
+            let link = fs::read_link(e.path()).ok()?;
+            let inode = link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()?;
+            Some((fd, inode))
+        })
+        .collect()
 }
 
 /// Socket inode numbers held open by a process.

@@ -14,17 +14,27 @@ use std::time::Duration;
 
 use aya::Ebpf;
 use aya::maps::{Array, HashMap, MapData, RingBuf};
-use aya::programs::{CgroupSockAddr, links::CgroupAttachMode};
-use phoswire_common::{Event, ExeKey, MODE_DISABLED, MODE_ENFORCE, MODE_LEARN, cfg};
+use aya::programs::{CgroupSkb, CgroupSkbAttachType, CgroupSock, CgroupSockAddr, links::CgroupAttachMode};
+use phoswire_common::{Event, ExeKey, MODE_DISABLED, MODE_ENFORCE, MODE_LEARN, SockOwner, cfg};
 
 use crate::btf::Btf;
 use crate::config::Mode;
 
-const PROGRAMS: [&str; 4] = ["phoswire_connect4", "phoswire_connect6", "phoswire_sendmsg4", "phoswire_sendmsg6"];
+/// Outbound hooks.
+const SOCK_ADDR: [&str; 4] = ["phoswire_connect4", "phoswire_connect6", "phoswire_sendmsg4", "phoswire_sendmsg6"];
+/// Record and forget which program opened each socket.
+const SOCK: [&str; 2] = ["phoswire_sock_create", "phoswire_sock_release"];
+/// Inbound hook.
+const INGRESS: &str = "phoswire_ingress";
+
+// From the kernel's asm-generic/socket.h; not in the libc crate.
+const SO_COOKIE: libc::c_int = 57;
+const SO_NETNS_COOKIE: libc::c_int = 71;
 
 /// The maps the service changes while running.
 pub struct Maps {
     config: Array<MapData, u64>,
+    owners: HashMap<MapData, u64, SockOwner>,
     allowed: HashMap<MapData, ExeKey, u8>,
     /// What is in `allowed` right now.
     installed: StdHashMap<ExeKey, u8>,
@@ -65,41 +75,84 @@ pub fn load() -> Result<(Ebpf, Maps, Events), String> {
     for (slot, _, off) in &offsets {
         config.set(*slot, off, 0).map_err(|e| e.to_string())?;
     }
+    // Without it, sockets in containers are filtered like the host's.
+    if let Some(cookie) = own_netns_cookie() {
+        config.set(cfg::NETNS_COOKIE, &cookie, 0).map_err(|e| e.to_string())?;
+    }
+    let owners = HashMap::try_from(take(&mut ebpf, "SOCK_OWNER")?).map_err(|e| e.to_string())?;
     let allowed = HashMap::try_from(take(&mut ebpf, "ALLOWED")?).map_err(|e| e.to_string())?;
     let events = RingBuf::try_from(take(&mut ebpf, "EVENTS")?).map_err(|e| e.to_string())?;
 
-    for name in PROGRAMS {
-        let prog: &mut CgroupSockAddr = ebpf
-            .program_mut(name)
-            .ok_or_else(|| format!("program {name} missing from the object"))?
-            .try_into()
-            .map_err(|e| format!("{name}: {e}"))?;
-        prog.load().map_err(|e| format!("the kernel refused {name}: {e}"))?;
+    let refused = |name: &str, e: aya::programs::ProgramError| format!("the kernel refused {name}: {e}");
+    for name in SOCK_ADDR {
+        let prog: &mut CgroupSockAddr = program(&mut ebpf, name)?;
+        prog.load().map_err(|e| refused(name, e))?;
     }
-    Ok((ebpf, Maps { config, allowed, installed: StdHashMap::new() }, Events(events)))
+    for name in SOCK {
+        let prog: &mut CgroupSock = program(&mut ebpf, name)?;
+        prog.load().map_err(|e| refused(name, e))?;
+    }
+    let prog: &mut CgroupSkb = program(&mut ebpf, INGRESS)?;
+    prog.load().map_err(|e| refused(INGRESS, e))?;
+    Ok((ebpf, Maps { config, owners, allowed, installed: StdHashMap::new() }, Events(events)))
+}
+
+fn program<'a, T>(ebpf: &'a mut Ebpf, name: &str) -> Result<&'a mut T, String>
+where
+    &'a mut T: TryFrom<&'a mut aya::programs::Program, Error = aya::programs::ProgramError>,
+{
+    ebpf.program_mut(name)
+        .ok_or_else(|| format!("program {name} missing from the object"))?
+        .try_into()
+        .map_err(|e| format!("{name}: {e}"))
+}
+
+/// The cookie of the network namespace this process is in.
+fn own_netns_cookie() -> Option<u64> {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+    sockopt_u64(sock.as_raw_fd(), SO_NETNS_COOKIE)
+}
+
+fn sockopt_u64(fd: libc::c_int, opt: libc::c_int) -> Option<u64> {
+    let mut v: u64 = 0;
+    let mut len = size_of::<u64>() as libc::socklen_t;
+    let rc = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, opt, (&mut v as *mut u64).cast(), &mut len) };
+    (rc == 0).then_some(v)
 }
 
 fn take(ebpf: &mut Ebpf, name: &str) -> Result<aya::maps::Map, String> {
     ebpf.take_map(name).ok_or_else(|| format!("map {name} missing from the object"))
 }
 
-/// Attaches the loaded programs to `cgroup` and every cgroup below it
-/// (`/sys/fs/cgroup` for the whole machine). Returns how many were attached.
-pub fn attach(ebpf: &mut Ebpf, cgroup: &Path) -> Result<usize, String> {
+// aya attaches through BPF links below and passes the mode on as link
+// flags, which the kernel refuses for cgroups unless they are zero
+// ("Single"). Cgroup links always coexist with other programs on the same
+// cgroup (systemd's, for one) regardless.
+
+/// Starts recording which program opens each socket in `cgroup` (and every
+/// cgroup below it). Done before `attach_filters`, so that once inbound
+/// filtering starts every new socket has a known owner.
+pub fn attach_owners(ebpf: &mut Ebpf, cgroup: &Path) -> Result<usize, String> {
     let dir = File::open(cgroup).map_err(|e| format!("opening cgroup {}: {e}", cgroup.display()))?;
-    for name in PROGRAMS {
-        let prog: &mut CgroupSockAddr = ebpf
-            .program_mut(name)
-            .ok_or_else(|| format!("program {name} missing"))?
-            .try_into()
-            .map_err(|e| format!("{name}: {e}"))?;
-        // aya attaches through a BPF link here and passes the mode on as
-        // link flags, which the kernel refuses for cgroups unless they are
-        // zero ("Single"). Cgroup links always coexist with other programs
-        // on the same cgroup (systemd's, for one) regardless.
+    for name in SOCK {
+        let prog: &mut CgroupSock = program(ebpf, name)?;
         prog.attach(&dir, CgroupAttachMode::Single).map_err(|e| format!("attaching {name}: {e}"))?;
     }
-    Ok(PROGRAMS.len())
+    Ok(SOCK.len())
+}
+
+/// Attaches the filters to `cgroup` and every cgroup below it
+/// (`/sys/fs/cgroup` for the whole machine). Returns how many were attached.
+pub fn attach_filters(ebpf: &mut Ebpf, cgroup: &Path) -> Result<usize, String> {
+    let dir = File::open(cgroup).map_err(|e| format!("opening cgroup {}: {e}", cgroup.display()))?;
+    for name in SOCK_ADDR {
+        let prog: &mut CgroupSockAddr = program(ebpf, name)?;
+        prog.attach(&dir, CgroupAttachMode::Single).map_err(|e| format!("attaching {name}: {e}"))?;
+    }
+    let prog: &mut CgroupSkb = program(ebpf, INGRESS)?;
+    prog.attach(&dir, CgroupSkbAttachType::Ingress, CgroupAttachMode::Single)
+        .map_err(|e| format!("attaching {INGRESS}: {e}"))?;
+    Ok(SOCK_ADDR.len() + 1)
 }
 
 impl Maps {
@@ -154,6 +207,14 @@ impl Maps {
 
     pub fn installed(&self) -> &StdHashMap<ExeKey, u8> {
         &self.installed
+    }
+
+    /// Records the owner of a socket that existed before the service
+    /// started (and so before the creation hook was there to see it).
+    /// `fd` is a copy of the socket in this process.
+    pub fn record_owner(&mut self, fd: libc::c_int, owner: SockOwner) -> Result<(), String> {
+        let cookie = sockopt_u64(fd, SO_COOKIE).ok_or("cannot read the socket's cookie")?;
+        self.owners.insert(&cookie, &owner, 0).map_err(|e| e.to_string())
     }
 }
 

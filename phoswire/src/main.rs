@@ -50,6 +50,12 @@ enum Command {
         /// `/opt/app-1.2.3/bin/app`), allow only this version instead of every version
         #[arg(long)]
         exact: bool,
+        /// Also accept unsolicited inbound connections (for servers)
+        #[arg(long)]
+        inbound: bool,
+        /// Withdraw inbound access from a rule that has it
+        #[arg(long, conflicts_with = "inbound")]
+        outbound_only: bool,
     },
     /// Remove a rule by path or by its number from `list` (root)
     Remove { target: String },
@@ -110,13 +116,13 @@ fn run(command: Command) -> Result<(), String> {
         Command::Whois { pid } => return service::whois(pid).map(|m| println!("{m}")),
         Command::Status => Request::Status,
         Command::Mode { mode, hours } => Request::SetMode { mode, hours },
-        Command::Allow { path, exact } => {
+        Command::Allow { path, exact, inbound, outbound_only } => {
             let resolved = procs::resolve_path(&path)?;
             let given = std::path::absolute(&path).map_err(|e| format!("{path}: {e}"))?;
             if given != std::path::Path::new(&resolved) {
                 println!("note: {path} is a link to {resolved}; the rule is for that file");
             }
-            Request::Allow { path: resolved, exact }
+            Request::Allow { path: resolved, exact, inbound, outbound_only }
         }
         Command::Remove { target } => match target.parse::<usize>() {
             Ok(index) => Request::RemoveIndex { index },
@@ -210,6 +216,9 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                     Source::Manual => "manual",
                     Source::Learned => "learned",
                 }];
+                if r.inbound {
+                    tags.push("inbound");
+                }
                 if patterns::is_pattern(&r.path) {
                     tags.push("any version");
                 } else if r.exact {
@@ -244,7 +253,15 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                 println!("Nothing has been blocked.");
             }
             for b in &entries {
-                println!("{}  -> {} {}  x{}  {}", b.path, protocol_name(b.protocol), b.remote, b.count, age(b.last));
+                println!(
+                    "{}  {} {} {}  x{}  {}",
+                    b.path,
+                    if b.inbound { "<-" } else { "->" },
+                    protocol_name(b.protocol),
+                    b.remote,
+                    b.count,
+                    age(b.last)
+                );
             }
         }
         Reply::Connections { apps, .. } => {

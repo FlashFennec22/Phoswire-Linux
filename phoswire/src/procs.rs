@@ -57,6 +57,16 @@ fn parse_mountinfo(text: &str) -> HashMap<u64, u64> {
     out
 }
 
+/// Whether two identities are the same file. A generation of `GEN_ANY`
+/// (from a file system that does not report generations to userspace, such
+/// as tmpfs, while the kernel side reads the real one) matches any, as it
+/// does in the kernel's whitelist lookups.
+pub fn same_file(a: &ExeKey, b: &ExeKey) -> bool {
+    a.dev == b.dev
+        && a.ino == b.ino
+        && (a.generation == b.generation || a.generation == GEN_ANY || b.generation == GEN_ANY)
+}
+
 /// The identity the kernel side will compute for the program at `path`
 /// (symlinks followed, as exec does), in this process's mount namespace.
 pub fn exe_key(path: &Path, mounts: &mut Mounts) -> Result<ExeKey, String> {
@@ -173,6 +183,19 @@ pub fn in_cgroup(pid: u32, scope: &str) -> bool {
     })
 }
 
+/// A copy, in this process, of file descriptor `fd` of process `pid`
+/// (`pidfd_getfd`; needs root). The original is untouched.
+pub fn borrow_fd(pid: u32, fd: i32) -> Option<OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0 as libc::c_long) };
+    if pidfd < 0 {
+        return None;
+    }
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd as i32) };
+    let copy = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd() as libc::c_long, fd as libc::c_long, 0 as libc::c_long) };
+    (copy >= 0).then(|| unsafe { OwnedFd::from_raw_fd(copy as i32) })
+}
+
 pub fn pids() -> Vec<u32> {
     let Ok(dir) = fs::read_dir("/proc") else { return Vec::new() };
     dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
@@ -196,6 +219,16 @@ pub fn resolve_path(path: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_generations_match_any() {
+        let k = |generation| ExeKey { dev: 1, ino: 2, generation, _pad: 0 };
+        assert!(same_file(&k(7), &k(7)));
+        assert!(same_file(&k(7), &k(GEN_ANY)));
+        assert!(same_file(&k(GEN_ANY), &k(7)));
+        assert!(!same_file(&k(7), &k(8)), "a reused inode number is another file");
+        assert!(!same_file(&k(7), &ExeKey { ino: 3, ..k(7) }));
+    }
 
     #[test]
     fn mountinfo_gives_kernel_device_numbers() {

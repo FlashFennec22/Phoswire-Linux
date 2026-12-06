@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use phoswire_common::{AF_INET6, Event, ExeKey, allow, verdict};
+use std::os::fd::AsRawFd;
+
+use phoswire_common::{AF_INET6, Event, ExeKey, SockOwner, allow, hook, verdict};
 
 use crate::config::{self, Config, Mode, Source};
 use crate::conns;
@@ -242,7 +244,7 @@ impl Core {
                 .and_then(|f| f.iter().map(|p| procs::exe_key(Path::new(p), &mut mounts)).collect());
             match keys {
                 Ok(keys) if !keys.is_empty() => {
-                    keys.into_iter().for_each(|key| grant(&mut want, key, &rule.path, allow::ALL));
+                    keys.into_iter().for_each(|key| grant(&mut want, key, &rule.path, rule_rights(rule)));
                 }
                 result => {
                     // Missing (perhaps mid-update): keep what the rule had.
@@ -253,7 +255,7 @@ impl Core {
                         warnings.push(format!("{why}; the rule does nothing until the file exists"));
                     }
                     for key in before {
-                        grant(&mut want, key, &rule.path, allow::ALL);
+                        grant(&mut want, key, &rule.path, rule_rights(rule));
                     }
                 }
             }
@@ -349,7 +351,7 @@ impl Core {
                     None => format!("mode: {mode}"),
                 })
             }
-            Request::Allow { path, exact } => {
+            Request::Allow { path, exact, inbound, outbound_only } => {
                 if !path.starts_with('/') {
                     return Err(format!("{path}: give the full path"));
                 }
@@ -361,7 +363,11 @@ impl Core {
                     false => versioned(&path).unwrap_or_else(|| path.clone()),
                 };
                 let mut new = self.cfg.clone();
-                let added = new.add(target.clone(), Source::Manual);
+                let added = new.add(target.clone(), inbound, Source::Manual);
+                if outbound_only
+                    && let Some(i) = new.find(&target) {
+                        new.rules[i].inbound = false;
+                    }
                 if exact {
                     if let Some(i) = new.find(&target) {
                         new.rules[i].exact = true;
@@ -370,15 +376,19 @@ impl Core {
                     // Fold rules for other single versions into the pattern.
                     new.generalize(versioned);
                 }
-                if !added && !exact {
+                let before = self.cfg.find(&target).map(|i| self.cfg.rules[i].inbound);
+                let after = new.find(&target).map(|i| new.rules[i].inbound);
+                if !added && !exact && before == after {
                     return done(format!("already allowed: {target}"));
                 }
                 self.commit(new)?;
-                self.blocked.retain(|_, b| !path_matches(&target, &b.path));
-                log(&format!("allowed {target}"));
+                let inbound_now = after == Some(true);
+                self.blocked.retain(|_, b| !path_matches(&target, &b.path) || (b.inbound && !inbound_now));
+                log(&format!("allowed {target} (inbound {inbound_now})"));
+                let what = if inbound_now { "allowed, inbound connections too" } else { "allowed" };
                 let mut msg = match is_pattern(&target) {
-                    true => format!("allowed: {target}\n(any version of it; `allow --exact` allows only the one given)"),
-                    false => format!("allowed: {target}"),
+                    true => format!("{what}: {target}\n(any version of it; `allow --exact` allows only the one given)"),
+                    false => format!("{what}: {target}"),
                 };
                 if !config::rule_protected(&target) {
                     msg.push_str(
@@ -472,6 +482,9 @@ impl Core {
     }
 
     pub fn on_event(&mut self, ev: Event) {
+        if ev.hook == hook::INBOUND {
+            return self.on_inbound(ev);
+        }
         let identified = ev.key != ExeKey::default();
         if !identified {
             self.counters.unidentified += 1;
@@ -518,7 +531,7 @@ impl Core {
                     // The old version of a whitelisted program, replaced
                     // while it ran (possibly before Phoswire started).
                     self.allow_key(ev.key, p, "a replaced copy that is still running");
-                } else if procs::exe_key(Path::new(p), &mut Mounts::new()).is_ok_and(|k| k == ev.key) {
+                } else if procs::exe_key(Path::new(p), &mut Mounts::new()).is_ok_and(|k| procs::same_file(&k, &ev.key)) {
                     // The program was updated since the whitelist was last
                     // resolved, and this is the new version: let it through
                     // from now on rather than at the next refresh.
@@ -552,6 +565,62 @@ impl Core {
         }
     }
 
+    /// A connection or datagram from another machine that was dropped. As on
+    /// Windows, inbound is never learned: it only goes in the blocked list,
+    /// from where `allow --inbound` lets it in.
+    fn on_inbound(&mut self, ev: Event) {
+        self.counters.blocked += 1;
+        // `pid` opened the socket, and may be long gone.
+        let subject = match self.program_of(ev.pid, ev.key) {
+            Ok((path, _)) => path,
+            Err(_) => match self.keys.get(&ev.key) {
+                Some(origin) => origin.path.clone(),
+                None => format!("program of pid {} (exited)", ev.pid),
+            },
+        };
+        self.record_block(subject, &ev);
+    }
+
+    /// Records the owners of sockets that were open before the service
+    /// started, so that inbound filtering covers them too. Called once the
+    /// creation hook is attached (which covers every socket opened from
+    /// then on) and before the filters are.
+    pub fn record_existing_sockets(&mut self) {
+        let scope = self.scope();
+        let capable = conns::inbound_capable_inodes();
+        let mut mounts = Mounts::new();
+        let (mut recorded, mut failed) = (0, 0);
+        for pid in procs::pids() {
+            if !scope.is_empty() && !procs::in_cgroup(pid, &scope) {
+                continue;
+            }
+            let fds: Vec<i32> =
+                conns::socket_fds(pid).into_iter().filter(|(_, inode)| capable.contains(inode)).map(|(fd, _)| fd).collect();
+            if fds.is_empty() {
+                continue;
+            }
+            let Some(key) = procs::pid_exe_key(pid, &mut mounts) else { continue };
+            for fd in fds {
+                let owner = SockOwner { key, pid, _pad: 0 };
+                match procs::borrow_fd(pid, fd).map(|copy| self.maps.record_owner(copy.as_raw_fd(), owner)) {
+                    Some(Ok(())) => recorded += 1,
+                    _ => failed += 1,
+                }
+            }
+        }
+        let mut msg = format!("inbound filtering covers {recorded} socket(s) that were already open");
+        if failed > 0 {
+            msg.push_str(&format!("; {failed} could not be looked at and are not filtered until reopened"));
+        }
+        log(&msg);
+    }
+
+    /// The cgroup the hooks are on, relative to the cgroup root; empty for
+    /// the whole machine.
+    fn scope(&self) -> String {
+        self.cgroup.strip_prefix(CGROUP_ROOT).unwrap_or(&self.cgroup).trim_end_matches('/').to_string()
+    }
+
     fn allow_key(&mut self, key: ExeKey, path: &str, what: &str) {
         if self.keys.contains_key(&key) {
             return;
@@ -570,7 +639,7 @@ impl Core {
     fn learn(&mut self, path: String, key: ExeKey) -> bool {
         let mut new = self.cfg.clone();
         let target = versioned(&path).unwrap_or_else(|| path.clone());
-        if !new.add(target.clone(), Source::Learned) {
+        if !new.add(target.clone(), false, Source::Learned) {
             return false;
         }
         match self.commit(new) {
@@ -598,8 +667,13 @@ impl Core {
 
     fn record_block(&mut self, subject: String, ev: &Event) {
         let now = config::now();
-        let remote = destination(ev);
-        if let Some(entry) = self.blocked.get_mut(&subject) {
+        let inbound = ev.hook == hook::INBOUND;
+        let remote = match inbound {
+            true => format!("{} to port {}", destination(ev), ev.local_port),
+            false => destination(ev),
+        };
+        let id = format!("{subject}|{inbound}");
+        if let Some(entry) = self.blocked.get_mut(&id) {
             entry.count += 1;
             entry.last = now;
             entry.remote = remote;
@@ -610,10 +684,7 @@ impl Core {
             && let Some(oldest) = self.blocked.iter().min_by_key(|(_, b)| b.last).map(|(k, _)| k.clone()) {
                 self.blocked.remove(&oldest);
             }
-        self.blocked.insert(
-            subject.clone(),
-            Blocked { path: subject, protocol: ev.protocol, remote, count: 1, last: now },
-        );
+        self.blocked.insert(id, Blocked { path: subject, inbound, protocol: ev.protocol, remote, count: 1, last: now });
     }
 
     /// Ends a learning period whose time is up, retrying if that fails.
@@ -662,7 +733,7 @@ impl Core {
         }
         let internet = conns::internet_socket_inodes();
         let mut mounts = Mounts::new();
-        let scope = self.cgroup.strip_prefix(CGROUP_ROOT).unwrap_or(&self.cgroup).trim_end_matches('/').to_string();
+        let scope = self.scope();
         for pid in procs::pids() {
             if !self.polled.insert(pid) {
                 continue;
@@ -726,6 +797,11 @@ impl Core {
     }
 }
 
+/// What a rule lets its program do, as the kernel side reads it.
+fn rule_rights(rule: &config::Rule) -> u8 {
+    allow::ALL | if rule.inbound { allow::INBOUND } else { 0 }
+}
+
 /// The folder whose changes may mean a rule's file was added or replaced:
 /// where the versions of a pattern are, or the folder holding a file.
 fn watched_dir(rule_path: &str) -> Option<PathBuf> {
@@ -755,12 +831,12 @@ fn running_program(pid: u32, key: ExeKey) -> Result<(String, bool), Unnamed> {
     let (path, deleted) = procs::process_exe(pid).ok_or(Unnamed::Gone)?;
     let mut mounts = Mounts::new();
     // The pid may have exec'd something else, or been reused, since.
-    if procs::pid_exe_key(pid, &mut mounts).ok_or(Unnamed::Gone)? != key {
+    if !procs::same_file(&procs::pid_exe_key(pid, &mut mounts).ok_or(Unnamed::Gone)?, &key) {
         return Err(Unnamed::Gone);
     }
     let path = procs::host_path(pid, &path).unwrap_or(path);
     // An old copy replaced by an update is no longer at its path to check.
-    if deleted || procs::exe_key(Path::new(&path), &mut mounts).is_ok_and(|k| k == key) {
+    if deleted || procs::exe_key(Path::new(&path), &mut mounts).is_ok_and(|k| procs::same_file(&k, &key)) {
         Ok((path, deleted))
     } else {
         Err(Unnamed::Foreign)
@@ -847,7 +923,9 @@ pub fn run(cgroup: &Path, ready: impl FnOnce()) -> Result<(), String> {
     // The whitelist goes into the kernel before the hooks are attached, so
     // nothing allowed is blocked in between.
     let core = Arc::new(Mutex::new(Core::start(maps, cgroup)?));
-    let hooks = engine::attach(&mut ebpf, cgroup)?;
+    let mut hooks = engine::attach_owners(&mut ebpf, cgroup)?;
+    core.lock().unwrap().record_existing_sockets();
+    hooks += engine::attach_filters(&mut ebpf, cgroup)?;
     core.lock().unwrap().attached(hooks);
 
     let c = core.clone();

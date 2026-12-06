@@ -21,11 +21,16 @@ FAILED=0
 SVC=""   # pattern matching the service process while it runs
 
 [ -x "$BIN" ] || { echo "build first: cargo build --release"; exit 1; }
+if [ -n "$(find phoswire phoswire-common phoswire-ebpf -name '*.rs' -newer "$BIN" -print -quit)" ]; then
+    echo "the binary is older than the source; run cargo build --release first"; exit 1
+fi
 sudo -v || exit 1
 
 cleanup() {
     [ -n "$SVC" ] && stop
     systemctl --user stop "$UNIT.scope" 2>/dev/null
+    sudo ip netns del pwtest 2>/dev/null
+    sudo ip netns del pwsrv 2>/dev/null
     sudo rm -rf "$STATE" "$PHOSWIRE_RUNTIME_DIR"
     rm -rf "$WORK"
 }
@@ -43,8 +48,11 @@ pw() { sudo env PHOSWIRE_STATE_DIR="$STATE" PHOSWIRE_RUNTIME_DIR="$PHOSWIRE_RUNT
 pw_user() { "$BIN" "$@" 2>&1 | sed 's/^/    | /'; }
 
 
+# start [NETNS]: starts the service, inside network namespace NETNS if given.
 start() {
-    sudo env PHOSWIRE_STATE_DIR="$STATE" PHOSWIRE_RUNTIME_DIR="$PHOSWIRE_RUNTIME_DIR" "$BIN" run --cgroup "$CG" 2>&1 \
+    local netns=()
+    [ -n "${1:-}" ] && netns=(nsenter --net=/run/netns/"$1")
+    sudo "${netns[@]}" env PHOSWIRE_STATE_DIR="$STATE" PHOSWIRE_RUNTIME_DIR="$PHOSWIRE_RUNTIME_DIR" "$BIN" run --cgroup "$CG" 2>&1 \
         | sed 's/^/    [service] /' &
     SVC="^$BIN run --cgroup $CG\$"
     # Ready once it answers: requests are served only after the hooks are attached.
@@ -59,19 +67,55 @@ stop() {
 
 # Runs a command inside the test cgroup.
 in_scope() { sh -c 'echo $$ > "$1/cgroup.procs" && shift && exec "$@"' sh "$CG" "$@"; }
+# The same, inside network namespace pwsrv (phase 5c), as this user.
+in_srv() { sudo nsenter --net=/run/netns/pwsrv runuser -u "$USER" -- sh -c 'echo $$ > "$1/cgroup.procs" && shift && exec "$@"' sh "$CG" "$@"; }
+RUN=in_scope   # how `expect` runs its command
 
 # expect ok|blocked NAME COMMAND...: runs COMMAND in the test cgroup and
 # checks whether its connection went through.
 expect() {
     local want=$1 name=$2; shift 2
     local out got
-    out=$(in_scope "$@" 2>&1); [ $? -eq 0 ] && got=ok || got=blocked
+    out=$($RUN "$@" 2>&1); [ $? -eq 0 ] && got=ok || got=blocked
     if [ "$got" = "$want" ]; then echo "  PASS  $name: $got"
     else echo "  FAIL  $name: expected $want, got $got"; echo "$out" | tail -2 | sed 's/^/        /'; FAILED=1; fi
 }
 CURL=(curl -sS -m 8 -o /dev/null https://example.com)
 PYTCP=(python3 -c "import socket; socket.create_connection(('1.1.1.1', 443), 5)")
 PYUDP=(python3 -c "import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', ('9.9.9.9', 53))")
+
+# Inbound needs another machine: traffic from this one to itself is always
+# allowed. And the system's own firewall (ufw here) judges inbound traffic
+# too, so to test Phoswire alone, phase 5c runs the service and the
+# receiving programs in a network namespace of their own (pwsrv,
+# 10.199.0.1), cabled by a veth pair to another (pwtest, 10.199.0.2) that
+# plays the other machine. Neither has any firewall rules; both are removed
+# at the end. Phoswire's hooks belong to the cgroup, so they apply there too.
+# Commands enter the namespaces with `nsenter --net`, which switches only the
+# network: `ip netns exec` also remounts /sys, hiding /sys/fs/cgroup.
+HERE=10.199.0.1; THERE=10.199.0.2
+setup_peer() {
+    sudo ip netns add pwsrv && sudo ip netns add pwtest &&
+    sudo ip -n pwsrv link add pw0 type veth peer name pw1 netns pwtest &&
+    sudo ip -n pwsrv addr add $HERE/24 dev pw0 && sudo ip -n pwsrv link set pw0 up && sudo ip -n pwsrv link set lo up &&
+    sudo ip -n pwtest addr add $THERE/24 dev pw1 && sudo ip -n pwtest link set pw1 up && sudo ip -n pwtest link set lo up
+}
+there() { sudo nsenter --net=/run/netns/pwtest python3 -c "$1"; }
+# serve_tcp PROGRAM PORT SECONDS: a TCP server here, in the test cgroup,
+# waiting that long for one connection.
+serve_tcp() { in_srv "$1" -c "import socket; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('$HERE', $2)); s.listen(); s.settimeout($3); s.accept()" >/dev/null 2>&1 & }
+# expect_in ok|blocked NAME PORT: connects from the other machine.
+expect_in() {
+    local got
+    there "import socket; socket.create_connection(('$HERE', $3), 3)" >/dev/null 2>&1 && got=ok || got=blocked
+    if [ "$got" = "$1" ]; then echo "  PASS  $2: $got"; else echo "  FAIL  $2: expected $1, got $got"; FAILED=1; fi
+}
+# expect_reported NAME PROGRAM: Phoswire's blocked list has an inbound entry
+# for PROGRAM, so the block above was Phoswire's and nothing else's.
+expect_reported() {
+    if "$BIN" blocked | grep -F -- "$2" | grep -q -- " <- "; then echo "  PASS  $1: reported"
+    else echo "  FAIL  $1: no inbound entry in \`phoswire blocked\`"; "$BIN" blocked | sed 's/^/        /'; FAILED=1; fi
+}
 
 echo; echo "=== 1. Fresh start: normal mode, empty whitelist"
 start
@@ -139,6 +183,49 @@ expect ok "version 1.0.1, new since the rule" "$WORK/versions/1.0.1" -c "import 
 cp "$WORK/versions/1.0.0" "$WORK/versions/notaversion"
 sleep 1.5
 expect blocked "a file that is not a version" "$WORK/versions/notaversion" -c "import socket; socket.create_connection(('1.1.1.1', 443), 5)"
+
+echo; echo "=== 5c. Inbound connections"
+stop
+if setup_peer; then
+    # A server that was listening before the service started is covered too.
+    cp "$(readlink -f /usr/bin/python3)" "$WORK/early"
+    serve_tcp "$WORK/early" 8768 30; sleep 0.5
+    start pwsrv
+    RUN=in_srv
+    expect_in blocked "TCP to a server older than the service" 8768
+    expect_reported "that block" "$WORK/early"
+    pw allow --inbound "$WORK/early"
+    expect_in ok "the same after allow --inbound" 8768
+
+    cp "$(readlink -f /usr/bin/python3)" "$WORK/srv"
+    serve_tcp "$WORK/srv" 8765 10; sleep 0.5
+    expect_in blocked "TCP to a program with no rule" 8765
+    expect_reported "that block" "$WORK/srv"
+    pw allow --inbound "$WORK/srv"
+    expect_in ok "TCP after allow --inbound" 8765
+    serve_tcp "$WORK/srv" 8765 10; sleep 0.5
+    pw allow --outbound-only "$WORK/srv"
+    expect_in blocked "TCP after allow --outbound-only" 8765
+
+    # UDP: replies to what a program sent are let in; anything else is not.
+    cp "$(readlink -f /usr/bin/python3)" "$WORK/udp"
+    pw allow "$WORK/udp"
+    there "import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('$THERE', 9999)); s.settimeout(8); d, a = s.recvfrom(100); s.sendto(b'pong', a)" >/dev/null 2>&1 &
+    sleep 0.5
+    expect ok "UDP reply to a datagram the program sent" "$WORK/udp" -c "import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('$HERE', 8766)); s.sendto(b'ping', ('$THERE', 9999)); s.settimeout(3); s.recvfrom(100)"
+    (sleep 1; there "import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(3): s.sendto(b'hello', ('$HERE', 8767)); time.sleep(0.5)" >/dev/null 2>&1) &
+    SENDER=$!
+    expect blocked "UDP nobody asked for" "$WORK/udp" -c "import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('$HERE', 8767)); s.settimeout(4); s.recvfrom(100)"
+    wait $SENDER
+    expect_reported "that block" "$WORK/udp"
+    RUN=in_scope
+    stop
+else
+    echo "  FAIL  could not set up the test network"; FAILED=1
+fi
+start
 
 echo; echo "=== 6. Removing a rule"
 pw remove /usr/bin/curl

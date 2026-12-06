@@ -5,11 +5,17 @@ application firewall with a learning mode, to Linux. Work in progress: the
 service and command line work; there is no tray or window yet.
 
 It uses **no nftables, iptables or netfilter**. Instead, eBPF programs are
-attached to a cgroup (the root one, so the whole machine) and run on every
-`connect()` and every `sendmsg()` with a destination, for IPv4 and IPv6. A
-program not on the whitelist gets `EPERM`. Traffic that passes still goes
-through whatever firewall the system has, so both must allow it, as with
-Phoswire and Windows Firewall.
+attached to a cgroup (the root one, so the whole machine):
+
+- **Outbound:** they run on every `connect()` and every `sendmsg()` with a
+  destination, for IPv4 and IPv6. A program not on the whitelist gets
+  `EPERM`.
+- **Inbound:** they drop new connections to listening sockets, and
+  datagrams nobody asked for, unless the receiving program's rule allows
+  inbound connections.
+
+Traffic that passes still goes through whatever firewall the system has,
+so both must allow it, as with Phoswire and Windows Firewall.
 
 ## Using it
 
@@ -20,6 +26,7 @@ phoswire list
 phoswire blocked
 phoswire connections
 sudo phoswire allow /usr/bin/firefox
+sudo phoswire allow --inbound /usr/sbin/sshd  # a server: accept connections too
 sudo phoswire remove 3
 sudo phoswire mode normal|learning|disabled
 sudo phoswire stop | start | uninstall
@@ -56,6 +63,40 @@ The commands and their output follow the Windows version. Differences:
 Files: the whitelist is in `/var/lib/phoswire/config.json` (root only, same
 format as on Windows). The sockets are in `/run/phoswire`, and the log is
 in the journal (`journalctl -u phoswire`).
+
+## Inbound
+
+As on Windows, inbound is blocked unless a rule has `--inbound`
+(`allow --outbound-only` takes it away again). Learning never adds it;
+blocked attempts show in `phoswire blocked` marked `<-`. What counts as
+inbound:
+
+- **TCP:** a new connection to a listening socket. Packets on connections
+  already made, in either direction, pass.
+- **UDP:** a datagram to a socket that is not connected to one peer, unless
+  the socket sent to that address and port in the last 5 minutes (so
+  replies to games, QUIC and WebRTC get in). After sending to a multicast
+  or broadcast address, replies from anyone on that port get in (LAN and
+  mDNS discovery).
+- **Never filtered:** traffic from this machine to itself, whatever the
+  address. Also DHCP replies to the DHCP clients, and mDNS and LLMNR to
+  systemd-resolved.
+
+How it works: incoming packets are handled outside the receiving process,
+so a hook on socket creation records which program opened each socket. A
+`cgroup_skb/ingress` program then judges packets by that program's rule.
+At start the service records the owners of sockets that were already
+open, using `pidfd_getfd` to read their cookies.
+
+**Containers:** sockets in another network namespace (Docker, Podman) are
+not filtered in either direction. Their programs can't be identified from
+the host, and they have networking of their own, like the VMs the Windows
+version doesn't cover. Flatpak apps share the host's network and are
+filtered.
+
+**Socket-activated services:** systemd opens their listening sockets, so
+inbound for them is judged by systemd's own rule. Allowing it inbound
+allows every socket-activated service.
 
 ## Learning
 
@@ -124,13 +165,12 @@ working on userspace code, but the resulting binary can't filter.
 state and sockets in temporary folders (`PHOSWIRE_STATE_DIR`,
 `PHOSWIRE_RUNTIME_DIR`), then drives it through the command line. It
 checks blocking, allowing, root-only changes, learning, program updates,
-removal, persistence across restarts and fail-open. Run it as your normal
+inbound connections (from a throwaway network namespace standing in for
+another machine), removal, persistence across restarts and fail-open. Run it as your normal
 user; it asks for sudo once.
 
 ## Known gaps
 
-- **Inbound** isn't filtered yet. The Windows version blocks inbound by
-  default; that would need `cgroup/bind*` or `cgroup_skb/ingress`.
 - **Hard links share a rule.** Rules end up naming files, so every name of
   a hard-linked file counts as the same program. On Pop!_OS 26.04 the 116
   coreutils commands are all one file, so allowing `env` allows `ls`,

@@ -1,34 +1,54 @@
 //! Kernel side of Phoswire for Linux.
 //!
-//! Four `cgroup/sock_addr` programs run whenever a process in the cgroup
-//! they are attached to calls `connect()` (TCP, or UDP choosing a peer) or
-//! `sendmsg()` with a destination (unconnected UDP). They play the part of
-//! the WFP `ALE_AUTH_CONNECT` filters in the Windows version: returning 0
-//! makes the call fail with EPERM, returning 1 lets it go on to whatever
-//! firewall (nftables, ufw...) the system has, so traffic must be accepted
-//! by both.
+//! Outbound: four `cgroup/sock_addr` programs run whenever a process in the
+//! cgroup they are attached to calls `connect()` (TCP, or UDP choosing a
+//! peer) or `sendmsg()` with a destination (unconnected UDP). They play the
+//! part of the WFP `ALE_AUTH_CONNECT` filters in the Windows version:
+//! returning 0 makes the call fail with EPERM.
 //!
-//! These hooks are not part of netfilter. Nothing here touches nftables.
+//! Inbound: a `cgroup_skb/ingress` program sees every packet arriving at a
+//! socket, and drops new connections to listening TCP sockets and
+//! unsolicited datagrams to unconnected UDP sockets unless the socket's
+//! program may accept them: the WFP `ALE_AUTH_RECV_ACCEPT` filters. Since
+//! packets arrive outside the receiving process, two `cgroup/sock_*`
+//! programs record which program opened each socket.
+//!
+//! Whatever passes still goes to whatever firewall (nftables, ufw...) the
+//! system has, so traffic must be accepted by both. These hooks are not part
+//! of netfilter; nothing here touches nftables.
 
 #![no_std]
 #![no_main]
 
 use aya_ebpf::{
+    EbpfContext,
+    bindings::{__sk_buff, bpf_sock},
     helpers::{
-        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_task,
-        bpf_get_current_uid_gid, bpf_probe_read_kernel,
+        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_task, bpf_get_current_uid_gid,
+        bpf_get_netns_cookie, bpf_get_socket_cookie, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_sk_fullsock,
     },
-    macros::{cgroup_sock_addr, map},
-    maps::{Array, HashMap, RingBuf},
-    programs::SockAddrContext,
+    macros::{cgroup_skb, cgroup_sock, cgroup_sock_addr, map},
+    maps::{Array, HashMap, LruHashMap, RingBuf},
+    programs::{SkBuffContext, SockAddrContext, SockContext},
 };
 use phoswire_common::{
-    AF_INET, AF_INET6, Event, ExeKey, GEN_ANY, IPPROTO_UDP, MODE_DISABLED, MODE_LEARN, allow, cfg, hook,
-    verdict,
+    AF_INET, AF_INET6, Event, ExeKey, FlowKey, GEN_ANY, IPPROTO_TCP, IPPROTO_UDP, MODE_DISABLED, MODE_LEARN,
+    SockOwner, allow, cfg, hook, verdict,
 };
 
 const ALLOW: i32 = 1;
 const DENY: i32 = 0;
+
+/// `struct bpf_sock` states (the kernel's TCP states, shared by UDP).
+const STATE_ESTABLISHED: u32 = 1;
+const STATE_LISTEN: u32 = 10;
+const LOOPBACK_IFINDEX: u32 = 1;
+const ETH_P_IP: u16 = 0x0800;
+const ETH_P_IPV6: u16 = 0x86dd;
+/// How long replies to a datagram an unconnected socket sent are expected.
+const REPLY_WINDOW_NS: u64 = 300 * 1_000_000_000;
+/// At most one inbound report per socket this often.
+const REPORT_INTERVAL_NS: u64 = 1_000_000_000;
 
 /// Whitelisted executables, and what each may do (`allow::*` bits).
 #[map]
@@ -39,6 +59,22 @@ static CONFIG: Array<u64> = Array::with_max_entries(cfg::LEN, 0);
 
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+
+/// Socket cookie -> the program that opened it.
+#[map]
+static SOCK_OWNER: LruHashMap<u64, SockOwner> = LruHashMap::with_max_entries(65536, 0);
+
+/// Where unconnected UDP sockets sent datagrams, and when.
+#[map]
+static SENT: LruHashMap<FlowKey, u64> = LruHashMap::with_max_entries(65536, 0);
+
+/// Socket cookie -> when an inbound block on it was last reported.
+#[map]
+static REPORTED: LruHashMap<u64, u64> = LruHashMap::with_max_entries(4096, 0);
+
+// ---------------------------------------------------------------------------
+// Outbound
+// ---------------------------------------------------------------------------
 
 #[cgroup_sock_addr(connect4)]
 pub fn phoswire_connect4(ctx: SockAddrContext) -> i32 {
@@ -65,13 +101,35 @@ fn config(slot: u32) -> u64 {
     CONFIG.get(slot).copied().unwrap_or(0)
 }
 
+/// True for sockets in a network namespace other than the host's
+/// (containers), which Phoswire leaves alone.
+#[inline(always)]
+fn foreign_netns(ctx: *mut core::ffi::c_void) -> bool {
+    let host = config(cfg::NETNS_COOKIE);
+    host != 0 && unsafe { bpf_get_netns_cookie(ctx) } != host
+}
+
+#[inline(always)]
+fn rights_of(key: &ExeKey) -> u8 {
+    if key.ino == 0 {
+        return 0;
+    }
+    match unsafe { ALLOWED.get(key) } {
+        Some(r) => *r,
+        None => {
+            let any = ExeKey { generation: GEN_ANY, ..*key };
+            unsafe { ALLOWED.get(&any) }.copied().unwrap_or(0)
+        }
+    }
+}
+
 /// `V6` is fixed per program rather than read from the context: the
 /// verifier rejects any code path in an IPv4 hook that so much as touches
 /// the IPv6 address field, even one that can never run, and vice versa.
 #[inline(always)]
 fn decide<const V6: bool>(ctx: &SockAddrContext, hook: u8) -> i32 {
     let mode = config(cfg::MODE);
-    if mode == MODE_DISABLED {
+    if mode == MODE_DISABLED || foreign_netns(ctx.as_ptr()) {
         return ALLOW;
     }
 
@@ -113,37 +171,63 @@ fn decide<const V6: bool>(ctx: &SockAddrContext, hook: u8) -> i32 {
         Err(()) => ExeKey::default(),
     };
 
-    if key.ino != 0 {
-        let rights = match unsafe { ALLOWED.get(&key) } {
-            Some(r) => *r,
-            None => {
-                let any = ExeKey { generation: GEN_ANY, ..key };
-                unsafe { ALLOWED.get(&any) }.copied().unwrap_or(0)
-            }
-        };
-        if rights & allow::ALL != 0
-            || (rights & allow::DNS != 0 && matches!(port, 53 | 853 | 5353 | 5355))
-            || (rights & allow::DHCP != 0 && protocol == IPPROTO_UDP && (port == 67 || port == 547))
-        {
-            return ALLOW;
-        }
-    }
+    let rights = rights_of(&key);
+    let allowed = rights & allow::ALL != 0
+        || (rights & allow::DNS != 0 && matches!(port, 53 | 853 | 5353 | 5355))
+        || (rights & allow::DHCP != 0 && protocol == IPPROTO_UDP && (port == 67 || port == 547));
 
     let learning = mode == MODE_LEARN;
-    report(Event {
-        pid: (bpf_get_current_pid_tgid() >> 32) as u32,
-        uid: bpf_get_current_uid_gid() as u32,
-        key,
-        addr,
-        comm: bpf_get_current_comm().unwrap_or([0; 16]),
-        port,
-        family,
-        protocol,
-        hook,
-        verdict: if learning { verdict::LEARNED } else { verdict::BLOCKED },
-        _pad: 0,
-    });
-    if learning { ALLOW } else { DENY }
+    if !allowed {
+        report(Event {
+            pid: (bpf_get_current_pid_tgid() >> 32) as u32,
+            uid: bpf_get_current_uid_gid() as u32,
+            key,
+            addr,
+            comm: bpf_get_current_comm().unwrap_or([0; 16]),
+            port,
+            family,
+            protocol,
+            hook,
+            verdict: if learning { verdict::LEARNED } else { verdict::BLOCKED },
+            _pad: 0,
+            local_port: 0,
+            _pad2: [0; 6],
+        });
+        if !learning {
+            return DENY;
+        }
+    }
+    if hook == hook::SENDMSG && protocol == IPPROTO_UDP {
+        note_sent(ctx, addr, port);
+    }
+    ALLOW
+}
+
+/// Remembers that an unconnected UDP socket sent to `addr`:`port`, so that
+/// replies from there are let in.
+#[inline(always)]
+fn note_sent(ctx: &SockAddrContext, mut addr: [u8; 16], port: u16) {
+    // A dual-stack socket sending to ::ffff:a.b.c.d gets its replies as
+    // IPv4 packets: store the address the way those are read.
+    if is_v4_mapped(&addr) {
+        let v4 = [addr[12], addr[13], addr[14], addr[15]];
+        addr = [0; 16];
+        addr[..4].copy_from_slice(&v4);
+    }
+    // Replies to multicast or broadcast come from whoever answers.
+    let group = addr[0] == 0xff
+        || (addr[4..].iter().all(|&b| b == 0) && ((224..=239).contains(&addr[0]) || addr[..4] == [255; 4]));
+    if group {
+        addr = [0; 16];
+    }
+    let flow = FlowKey { cookie: unsafe { bpf_get_socket_cookie(ctx.as_ptr()) }, addr, port, _pad: [0; 6] };
+    let now = unsafe { bpf_ktime_get_ns() };
+    let _ = SENT.insert(&flow, &now, 0);
+}
+
+#[inline(always)]
+fn is_v4_mapped(a: &[u8; 16]) -> bool {
+    a[..10].iter().all(|&b| b == 0) && a[10] == 0xff && a[11] == 0xff
 }
 
 #[inline(always)]
@@ -155,6 +239,165 @@ fn is_loopback6(a: &[u8; 16]) -> bool {
     let mapped = zero10 && a[10] == 0xff && a[11] == 0xff && a[12] == 127;
     lo || mapped
 }
+
+// ---------------------------------------------------------------------------
+// Socket owners
+// ---------------------------------------------------------------------------
+
+#[cgroup_sock(sock_create)]
+pub fn phoswire_sock_create(ctx: SockContext) -> i32 {
+    let sk = ctx.sock;
+    let (family, protocol) =
+        unsafe { (core::ptr::read_volatile(&(*sk).family), core::ptr::read_volatile(&(*sk).protocol)) };
+    let inet = family == AF_INET as u32 || family == AF_INET6 as u32;
+    let filtered = protocol == IPPROTO_TCP as u32 || protocol == IPPROTO_UDP as u32;
+    if !inet || !filtered || foreign_netns(ctx.as_ptr()) {
+        return ALLOW;
+    }
+    if let Ok(Some(key)) = current_exe() {
+        let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
+        let owner = SockOwner { key, pid: (bpf_get_current_pid_tgid() >> 32) as u32, _pad: 0 };
+        let _ = SOCK_OWNER.insert(&cookie, &owner, 0);
+    }
+    ALLOW
+}
+
+#[cgroup_sock(sock_release)]
+pub fn phoswire_sock_release(ctx: SockContext) -> i32 {
+    let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
+    let _ = SOCK_OWNER.remove(&cookie);
+    let _ = REPORTED.remove(&cookie);
+    ALLOW
+}
+
+// ---------------------------------------------------------------------------
+// Inbound
+// ---------------------------------------------------------------------------
+
+#[cgroup_skb(ingress)]
+pub fn phoswire_ingress(ctx: SkBuffContext) -> i32 {
+    inbound(&ctx)
+}
+
+#[inline(always)]
+fn inbound(ctx: &SkBuffContext) -> i32 {
+    let mode = config(cfg::MODE);
+    if mode == MODE_DISABLED {
+        return ALLOW;
+    }
+    let skb = ctx.as_ptr() as *mut __sk_buff;
+    // From this machine to itself, whatever the address: always allowed.
+    if unsafe { core::ptr::read_volatile(&(*skb).ingress_ifindex) } == LOOPBACK_IFINDEX {
+        return ALLOW;
+    }
+    let sk: *mut bpf_sock = unsafe { core::ptr::read_volatile(&(*skb).__bindgen_anon_2.sk) };
+    if sk.is_null() {
+        return ALLOW;
+    }
+    let sk = unsafe { bpf_sk_fullsock(sk) };
+    if sk.is_null() {
+        return ALLOW;
+    }
+    let (protocol, state) =
+        unsafe { (core::ptr::read_volatile(&(*sk).protocol), core::ptr::read_volatile(&(*sk).state)) };
+    // Only something new is judged: a connection to a listening socket, or
+    // a datagram to a socket not connected to one peer. Everything else
+    // belongs to a connection already allowed.
+    let udp = protocol == IPPROTO_UDP as u32;
+    if protocol == IPPROTO_TCP as u32 {
+        if state != STATE_LISTEN {
+            return ALLOW;
+        }
+    } else if !udp || state == STATE_ESTABLISHED {
+        return ALLOW;
+    }
+
+    let cookie = unsafe { bpf_get_socket_cookie(skb as *mut core::ffi::c_void) };
+    // Sockets of unknown origin (from a container, or older than the
+    // service where it could not look them up) are left alone.
+    let Some(owner) = (unsafe { SOCK_OWNER.get(&cookie) }).copied() else { return ALLOW };
+
+    let Some((family, addr, sport, dport)) = parse(ctx) else { return ALLOW };
+    if (family == AF_INET && addr[0] == 127) || (family == AF_INET6 && is_loopback6(&addr)) {
+        return ALLOW;
+    }
+
+    let rights = rights_of(&owner.key);
+    if rights & allow::INBOUND != 0 {
+        return ALLOW;
+    }
+    let now = unsafe { bpf_ktime_get_ns() };
+    if udp {
+        if replied(cookie, addr, sport, now) || replied(cookie, [0; 16], sport, now) {
+            return ALLOW;
+        }
+        if (rights & allow::DHCP != 0 && (sport == 67 || sport == 547))
+            || (rights & allow::DNS != 0 && (dport == 5353 || dport == 5355))
+        {
+            return ALLOW;
+        }
+    }
+
+    let due = match unsafe { REPORTED.get(&cookie) } {
+        Some(&last) => now.wrapping_sub(last) >= REPORT_INTERVAL_NS,
+        None => true,
+    };
+    if due {
+        let _ = REPORTED.insert(&cookie, &now, 0);
+        report(Event {
+            pid: owner.pid,
+            uid: 0,
+            key: owner.key,
+            addr,
+            comm: [0; 16],
+            port: sport,
+            family,
+            protocol: protocol as u8,
+            hook: hook::INBOUND,
+            verdict: verdict::BLOCKED,
+            _pad: 0,
+            local_port: dport,
+            _pad2: [0; 6],
+        });
+    }
+    DENY
+}
+
+#[inline(always)]
+fn replied(cookie: u64, addr: [u8; 16], port: u16, now: u64) -> bool {
+    let flow = FlowKey { cookie, addr, port, _pad: [0; 6] };
+    unsafe { SENT.get(&flow) }.is_some_and(|&at| now.wrapping_sub(at) < REPLY_WINDOW_NS)
+}
+
+/// The sender and the ports of an incoming packet, whose data starts at the
+/// IP header in this hook. IPv4 addresses use the first four bytes.
+#[inline(always)]
+fn parse(ctx: &SkBuffContext) -> Option<(u16, [u8; 16], u16, u16)> {
+    let ethertype = u16::from_be(unsafe { core::ptr::read_volatile(&(*(ctx.as_ptr() as *mut __sk_buff)).protocol) } as u16);
+    let mut addr = [0u8; 16];
+    let (family, l4) = if ethertype == ETH_P_IP {
+        let vihl: u8 = ctx.load(0).ok()?;
+        let src: [u8; 4] = ctx.load(12).ok()?;
+        addr[..4].copy_from_slice(&src);
+        (AF_INET, ((vihl & 0x0f) as usize) * 4)
+    } else if ethertype == ETH_P_IPV6 {
+        let next: u8 = ctx.load(6).ok()?;
+        addr = ctx.load(8).ok()?;
+        // With extension headers the ports are further on; judge without them.
+        if next != IPPROTO_TCP && next != IPPROTO_UDP {
+            return Some((AF_INET6, addr, 0, 0));
+        }
+        (AF_INET6, 40)
+    } else {
+        return None;
+    };
+    let ports: [u8; 4] = ctx.load(l4).ok()?;
+    Some((family, addr, u16::from_be_bytes([ports[0], ports[1]]), u16::from_be_bytes([ports[2], ports[3]])))
+}
+
+// ---------------------------------------------------------------------------
+// Shared
+// ---------------------------------------------------------------------------
 
 /// Follows `current->mm->exe_file->f_inode` to the identity of the running
 /// executable. The field offsets come from userspace, which reads them from

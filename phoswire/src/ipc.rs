@@ -54,6 +54,12 @@ pub enum Request {
         /// Trust only this version of a program with a version in its path.
         #[serde(default)]
         exact: bool,
+        /// Also accept unsolicited inbound connections.
+        #[serde(default)]
+        inbound: bool,
+        /// Withdraw inbound access from a rule that has it.
+        #[serde(default)]
+        outbound_only: bool,
     },
     Remove { path: String },
     RemoveIndex { index: usize },
@@ -84,7 +90,8 @@ pub struct Status {
     /// Files the kernel side currently lets through (several per rule while
     /// an old version of a program is still running after an update).
     pub kernel_entries: usize,
-    /// Hooks attached (4 when filtering works).
+    /// Hooks attached (7 when filtering works: 4 outbound, 1 inbound, and 2
+    /// recording who opens each socket).
     pub hooks: usize,
     pub cgroup: String,
     pub warnings: Vec<String>,
@@ -115,6 +122,9 @@ pub struct Counters {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Blocked {
     pub path: String,
+    /// From another machine, rather than to one.
+    #[serde(default)]
+    pub inbound: bool,
     pub protocol: u8,
     pub remote: String,
     pub count: u64,
@@ -249,7 +259,7 @@ mod tests {
     fn only_requests_that_change_nothing_are_read_only() {
         assert!(Request::Status.read_only());
         assert!(Request::Connections.read_only());
-        assert!(!Request::Allow { path: "/x".into(), exact: false }.read_only());
+        assert!(!Request::Allow { path: "/x".into(), exact: false, inbound: true, outbound_only: false }.read_only());
         assert!(!Request::SetMode { mode: Mode::Learning, hours: None }.read_only());
         assert!(!Request::ClearBlocked.read_only());
     }

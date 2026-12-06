@@ -47,6 +47,9 @@ pub enum Source {
 pub struct Rule {
     /// Full path of the executable, or a version pattern (`.../versions/*`).
     pub path: String,
+    /// Also accept unsolicited inbound connections (servers).
+    #[serde(default)]
+    pub inbound: bool,
     pub source: Source,
     /// Unix seconds.
     pub added: u64,
@@ -176,12 +179,14 @@ impl Config {
         self.rules.iter().any(|r| path_matches(&r.path, path))
     }
 
-    /// Adds a rule; returns false if there already was one for `path`.
-    pub fn add(&mut self, path: String, source: Source) -> bool {
-        if self.find(&path).is_some() {
+    /// Adds a rule; returns false if there already was one for `path` (in
+    /// which case `inbound` is only ever widened).
+    pub fn add(&mut self, path: String, inbound: bool, source: Source) -> bool {
+        if let Some(i) = self.find(&path) {
+            self.rules[i].inbound |= inbound;
             return false;
         }
-        self.rules.push(Rule { path, source, added: now(), exact: false });
+        self.rules.push(Rule { path, inbound, source, added: now(), exact: false });
         true
     }
 
@@ -201,13 +206,15 @@ impl Config {
         changed
     }
 
-    /// Folds rules for the same path into the first of them: a rule added by
-    /// hand stays one, and the earliest date is kept.
+    /// Folds rules for the same path into the first of them: inbound access
+    /// is kept if either had it, a rule added by hand stays one, and the
+    /// earliest date is kept.
     fn merge_duplicates(&mut self) {
         let mut merged: Vec<Rule> = Vec::with_capacity(self.rules.len());
         for rule in std::mem::take(&mut self.rules) {
             match merged.iter_mut().find(|m| m.exact == rule.exact && m.path == rule.path) {
                 Some(m) => {
+                    m.inbound |= rule.inbound;
                     if rule.source == Source::Manual {
                         m.source = Source::Manual;
                     }
@@ -265,16 +272,19 @@ mod tests {
     #[test]
     fn rules_are_unique_per_path() {
         let mut cfg = Config::default();
-        assert!(cfg.add("/usr/bin/curl".into(), Source::Manual));
-        assert!(!cfg.add("/usr/bin/curl".into(), Source::Learned));
-        assert!(cfg.add("/usr/bin/wget".into(), Source::Learned));
+        assert!(cfg.add("/usr/bin/curl".into(), false, Source::Manual));
+        assert!(!cfg.add("/usr/bin/curl".into(), true, Source::Learned));
+        assert!(cfg.rules[0].inbound, "adding again widens inbound access");
+        assert!(!cfg.add("/usr/bin/curl".into(), false, Source::Learned));
+        assert!(cfg.rules[0].inbound, "but never narrows it");
+        assert!(cfg.add("/usr/bin/wget".into(), false, Source::Learned));
         assert_eq!(cfg.find("/usr/bin/wget"), Some(1));
         // Linux paths are case-sensitive, unlike Windows ones.
         assert!(!cfg.covers("/usr/bin/CURL"));
     }
 
     fn rule(path: &str, source: Source, added: u64) -> Rule {
-        Rule { path: path.into(), source, added, exact: false }
+        Rule { path: path.into(), inbound: false, source, added, exact: false }
     }
 
     #[test]
@@ -286,7 +296,7 @@ mod tests {
             rules: vec![
                 rule(&format!("{claude}/2.1.336"), Source::Learned, 20),
                 rule("/usr/bin/curl", Source::Learned, 5),
-                rule(&format!("{claude}/2.1.337"), Source::Manual, 30),
+                Rule { inbound: true, ..rule(&format!("{claude}/2.1.337"), Source::Manual, 30) },
                 pinned,
             ],
             ..Config::default()
@@ -296,7 +306,7 @@ mod tests {
         assert_eq!(cfg.rules.len(), 3);
         let r = &cfg.rules[0];
         assert_eq!(r.path, format!("{claude}/*"));
-        assert!(r.source == Source::Manual && r.added == 20);
+        assert!(r.inbound && r.source == Source::Manual && r.added == 20);
         assert!(cfg.rules[2].exact && !is_pattern(&cfg.rules[2].path));
         // Later versions are covered and found through the pattern.
         assert!(cfg.covers(&format!("{claude}/2.1.338")));
@@ -316,13 +326,18 @@ mod tests {
     #[test]
     fn configs_round_trip() {
         let mut cfg = Config { mode: Mode::Learning, learning_since: Some(5), ..Config::default() };
-        cfg.add("/usr/bin/curl".into(), Source::Manual);
+        cfg.add("/usr/bin/curl".into(), false, Source::Manual);
         let json = serde_json::to_string(&cfg).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(back.mode, Mode::Learning);
         assert_eq!(back.rules[0].path, "/usr/bin/curl");
-        // Fields only the Windows version knows are ignored.
-        let win = r#"{"mode":"normal","rules":[{"path":"/x","source":"learned","added":1,"inbound":true}]}"#;
-        assert_eq!(serde_json::from_str::<Config>(win).unwrap().rules.len(), 1);
+        // A rule as the Windows version writes it: `inbound` is understood,
+        // and fields only Windows knows (`service`) are ignored.
+        let win = r#"{"mode":"normal","rules":[{"path":"/x","service":"Dnscache","source":"learned","added":1,"inbound":true}]}"#;
+        let cfg = serde_json::from_str::<Config>(win).unwrap();
+        assert!(cfg.rules[0].inbound);
+        // Rules saved before inbound filtering existed are outbound only.
+        let old = r#"{"mode":"normal","rules":[{"path":"/x","source":"learned","added":1}]}"#;
+        assert!(!serde_json::from_str::<Config>(old).unwrap().rules[0].inbound);
     }
 }
