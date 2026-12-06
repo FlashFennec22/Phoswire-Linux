@@ -81,6 +81,12 @@ enum Command {
     /// Show the program path the service would record for a process
     #[command(hide = true)]
     Whois { pid: u32 },
+    /// Print the systemd hardening settings the service runs under
+    #[command(hide = true)]
+    Hardening,
+    /// Print the systemd unit `install` writes
+    #[command(hide = true)]
+    Unit,
     /// Service entry point, used by systemd
     #[command(hide = true)]
     Daemon,
@@ -111,6 +117,14 @@ fn run(command: Command) -> Result<(), String> {
             for (slot, what, off) in engine::offsets()? {
                 println!("{what:<22} {off:>5}   (config slot {slot})");
             }
+            return Ok(());
+        }
+        Command::Unit => {
+            print!("{}", systemd::unit());
+            return Ok(());
+        }
+        Command::Hardening => {
+            systemd::HARDENING.iter().for_each(|l| println!("{l}"));
             return Ok(());
         }
         Command::Whois { pid } => return service::whois(pid).map(|m| println!("{m}")),

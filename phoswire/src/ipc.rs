@@ -201,10 +201,12 @@ pub fn prepare_runtime_dir() -> Result<(), String> {
     match fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() && !m.file_type().is_symlink() && m.uid() == 0 && m.mode() & 0o022 == 0 => Ok(()),
         Ok(_) => Err(format!("{} exists but is not root's alone; remove it and try again", dir.display())),
-        Err(_) => fs::DirBuilder::new()
-            .mode(0o755)
-            .create(&dir)
-            .map_err(|e| format!("creating {}: {e}", dir.display())),
+        Err(_) => {
+            fs::DirBuilder::new().mode(0o755).create(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+            // Explicitly: the service's umask (0077) would make it root's alone,
+            // and the viewer socket in it unreachable.
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", dir.display()))
+        }
     }
 }
 

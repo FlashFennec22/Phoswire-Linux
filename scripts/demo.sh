@@ -48,12 +48,23 @@ pw() { sudo env PHOSWIRE_STATE_DIR="$STATE" PHOSWIRE_RUNTIME_DIR="$PHOSWIRE_RUNT
 pw_user() { "$BIN" "$@" 2>&1 | sed 's/^/    | /'; }
 
 
+# The service runs as a transient systemd service under the same hardening
+# as the installed one (capabilities, read-only system, syscall filter...),
+# so that the demo also shows it still works with only what it is given.
+# The demo's own state and sockets are in /tmp, so /tmp is writable here.
+HARDENING=()
+while IFS= read -r line; do HARDENING+=(-p "$line"); done < <("$BIN" hardening)
+RUNS=0
+
 # start [NETNS]: starts the service, inside network namespace NETNS if given.
 start() {
     local netns=()
-    [ -n "${1:-}" ] && netns=(nsenter --net=/run/netns/"$1")
-    sudo "${netns[@]}" env PHOSWIRE_STATE_DIR="$STATE" PHOSWIRE_RUNTIME_DIR="$PHOSWIRE_RUNTIME_DIR" "$BIN" run --cgroup "$CG" 2>&1 \
-        | sed 's/^/    [service] /' &
+    [ -n "${1:-}" ] && netns=(-p NetworkNamespacePath=/run/netns/"$1")
+    RUNS=$((RUNS + 1))
+    sudo systemd-run --quiet --collect --pipe --wait --unit="phoswire-demo-$$-$RUNS" \
+        "${HARDENING[@]}" -p ReadWritePaths=/tmp "${netns[@]}" \
+        -E PHOSWIRE_STATE_DIR="$STATE" -E PHOSWIRE_RUNTIME_DIR="$PHOSWIRE_RUNTIME_DIR" \
+        "$BIN" run --cgroup "$CG" 2>&1 | sed 's/^/    [service] /' &
     SVC="^$BIN run --cgroup $CG\$"
     # Ready once it answers: requests are served only after the hooks are attached.
     for _ in $(seq 100); do "$BIN" status >/dev/null 2>&1 && return; sleep 0.1; done

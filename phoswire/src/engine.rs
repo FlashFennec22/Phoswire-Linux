@@ -109,7 +109,9 @@ where
 
 /// The cookie of the network namespace this process is in.
 fn own_netns_cookie() -> Option<u64> {
-    let sock = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+    // Any socket will do; a Unix one keeps the service clear of Internet
+    // sockets altogether (`RestrictAddressFamilies=AF_UNIX`).
+    let sock = std::os::unix::net::UnixDatagram::unbound().ok()?;
     sockopt_u64(sock.as_raw_fd(), SO_NETNS_COOKIE)
 }
 

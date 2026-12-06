@@ -12,10 +12,55 @@ pub const UNIT_NAME: &str = "phoswire.service";
 pub const UNIT_PATH: &str = "/etc/systemd/system/phoswire.service";
 pub const INSTALLED_EXE: &str = "/usr/local/sbin/phoswire";
 
+/// What the service may do, beyond running as root. Kept apart from the
+/// rest of the unit so that `phoswire hardening` can print it and the demo
+/// can run the service under exactly these settings (`systemd-run -p`).
+///
+/// Capabilities, and why each is needed:
+/// - `CAP_BPF`: loading the programs and creating their maps;
+/// - `CAP_PERFMON`: reading kernel memory to identify programs
+///   (`bpf_probe_read_kernel`, `bpf_get_current_task`);
+/// - `CAP_NET_ADMIN`: loading networking programs and attaching them to cgroups;
+/// - `CAP_SYS_PTRACE`: reading other users' `/proc/PID/{exe,fd,root,ns}`,
+///   and `pidfd_getfd` to look at sockets open before the service started;
+/// - `CAP_DAC_READ_SEARCH`: finding and opening whitelisted programs in
+///   folders only their owners can read.
+///
+/// Not here, on purpose: `PrivateTmp`, `ProtectHome=yes`, `ProtectProc`,
+/// `ProcSubset`, `PrivateNetwork`. The service must see every program where
+/// it really is, every process, `/proc/net`, and the host's network.
+pub const HARDENING: &[&str] = &[
+    "CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH",
+    "NoNewPrivileges=yes",
+    "ProtectSystem=strict",
+    "ProtectHome=read-only",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectControlGroups=yes",
+    "ProtectClock=yes",
+    "ProtectHostname=yes",
+    "PrivateDevices=yes",
+    "RestrictNamespaces=yes",
+    "RestrictRealtime=yes",
+    "RestrictSUIDSGID=yes",
+    "LockPersonality=yes",
+    "MemoryDenyWriteExecute=yes",
+    // The service never talks to the network itself: Unix sockets only (the
+    // sockets of other programs it borrows to look at are not created here).
+    "RestrictAddressFamilies=AF_UNIX",
+    "IPAddressDeny=any",
+    "SystemCallArchitectures=native",
+    "SystemCallFilter=@system-service bpf pidfd_getfd",
+    "UMask=0077",
+];
+
 /// Starts before the network is configured (`network-pre.target`), so that
 /// nothing gets out unfiltered while the machine boots, and comes straight
 /// back if it dies: the hooks are only attached while it runs.
-const UNIT: &str = "\
+pub fn unit() -> String {
+    format!(
+        "\
 [Unit]
 Description=Phoswire application firewall
 Documentation=https://github.com/FlashFennec22/Phoswire
@@ -28,21 +73,21 @@ Conflicts=shutdown.target
 [Service]
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/local/sbin/phoswire daemon
+ExecStart={INSTALLED_EXE} daemon
 Restart=always
 RestartSec=1
 StateDirectory=phoswire
 StateDirectoryMode=0700
 RuntimeDirectory=phoswire
 RuntimeDirectoryMode=0755
-# No PrivateTmp or ProtectHome: the service must see every program where
-# it really is, /tmp and home folders included, to identify it.
-NoNewPrivileges=yes
-ProtectSystem=full
+{}
 
 [Install]
 WantedBy=multi-user.target
-";
+",
+        HARDENING.join("\n")
+    )
+}
 
 fn systemctl(args: &[&str]) -> Result<(), String> {
     let out = Command::new("systemctl").args(args).output().map_err(|e| format!("running systemctl: {e}"))?;
@@ -100,7 +145,7 @@ pub fn install(learning: bool, hours: Option<u32>) -> Result<String, String> {
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
         fs::rename(&tmp, &target).map_err(|e| format!("installing {}: {e}", target.display()))?;
     }
-    fs::write(UNIT_PATH, UNIT).map_err(|e| format!("writing {UNIT_PATH}: {e}"))?;
+    fs::write(UNIT_PATH, unit()).map_err(|e| format!("writing {UNIT_PATH}: {e}"))?;
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "--now", UNIT_NAME]).map_err(|e| format!("installed, but {e}"))?;
 
@@ -157,5 +202,23 @@ pub fn notify_ready() {
     };
     if let (Ok(sock), Ok(addr)) = (UnixDatagram::unbound(), addr) {
         let _ = sock.send_to_addr(b"READY=1", &addr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_unit_carries_the_hardening() {
+        let unit = unit();
+        for line in HARDENING {
+            assert!(unit.lines().any(|l| l == *line), "{line}");
+        }
+        assert!(unit.contains("ExecStart=/usr/local/sbin/phoswire daemon"));
+        // Settings that would hide programs from the service must stay out.
+        for banned in ["PrivateTmp", "ProtectHome=yes", "ProtectProc", "ProcSubset", "PrivateNetwork"] {
+            assert!(!unit.contains(banned), "{banned}");
+        }
     }
 }

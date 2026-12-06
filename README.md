@@ -98,6 +98,34 @@ filtered.
 inbound for them is judged by systemd's own rule. Allowing it inbound
 allows every socket-activated service.
 
+## Hardening
+
+The service runs as root, but systemd takes away everything it doesn't
+need (`phoswire unit` shows the unit as installed). systemd rates the
+unit 2.5 ("OK") on its exposure scale, where a plain root service is 9.1
+("UNSAFE"); check with `systemd-analyze security phoswire`.
+
+- **Capabilities:** only five.
+  - `CAP_BPF`: loading the programs.
+  - `CAP_PERFMON`: reading kernel memory to identify programs.
+  - `CAP_NET_ADMIN`: attaching networking hooks to cgroups.
+  - `CAP_SYS_PTRACE`: reading other users' `/proc` entries, and borrowing
+    their sockets with `pidfd_getfd` at start.
+  - `CAP_DAC_READ_SEARCH`: finding whitelisted programs in private folders.
+- **Filesystem:** everything is read-only except `/var/lib/phoswire` and
+  `/run/phoswire`, and kernel tunables, modules, logs and cgroups are
+  protected.
+- **System calls** are limited to `@system-service` plus `bpf` and
+  `pidfd_getfd`.
+- **Sockets:** the service may only create Unix sockets, and systemd
+  denies it all IP traffic of its own. Sockets it borrows from other
+  programs to look at don't count, since the restriction is on creating
+  sockets.
+- **Deliberately not set:** `PrivateTmp`, `ProtectHome=yes`,
+  `ProtectProc`, `ProcSubset` and `PrivateNetwork`. The service must see
+  every program where it really is, every process, `/proc/net`, and the
+  host's network.
+
 ## Learning
 
 As on Windows, learning has two sources. Each new connection by a
@@ -160,8 +188,9 @@ working on userspace code, but the resulting binary can't filter.
 
 ## Testing without risk
 
-`scripts/demo.sh` runs the service in the foreground (`phoswire run
---cgroup DIR`), attached only to a throwaway systemd scope. It keeps its
+`scripts/demo.sh` runs the service (`phoswire run --cgroup DIR`) as a
+transient systemd service with the installed unit's hardening, attached
+only to a throwaway systemd scope. It keeps its
 state and sockets in temporary folders (`PHOSWIRE_STATE_DIR`,
 `PHOSWIRE_RUNTIME_DIR`), then drives it through the command line. It
 checks blocking, allowing, root-only changes, learning, program updates,
@@ -182,4 +211,3 @@ user; it asks for sudo once.
   learned. It's listed in `status` as unresolved, as on Windows.
 - **Not covered by these hooks:** kernel sockets (kernel WireGuard, NFS),
   VM tap traffic, raw sockets, and the ICMP sockets `ping` uses.
-- **Hardening:** the systemd unit doesn't drop capabilities yet.
