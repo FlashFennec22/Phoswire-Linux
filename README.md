@@ -1,40 +1,84 @@
-# Phoswire for Linux — proof of concept
+# Phoswire for Linux
 
 A port of [Phoswire](https://github.com/FlashFennec22/Phoswire), the Windows
-application firewall with a learning mode, to Linux. This first step only
-shows that the core works. There is no service, tray or CLI yet.
+application firewall with a learning mode, to Linux. Work in progress: the
+service and command line work; there is no tray or window yet.
 
 It uses **no nftables, iptables or netfilter**. Instead, eBPF programs are
-attached to a cgroup and run on every `connect()` and every `sendmsg()` with
-a destination, for IPv4 and IPv6. A program not on the whitelist gets
-`EPERM`. Traffic that passes still goes through whatever firewall the system
-has, so both must allow it, as with Phoswire and Windows Firewall.
+attached to a cgroup (the root one, so the whole machine) and run on every
+`connect()` and every `sendmsg()` with a destination, for IPv4 and IPv6. A
+program not on the whitelist gets `EPERM`. Traffic that passes still goes
+through whatever firewall the system has, so both must allow it, as with
+Phoswire and Windows Firewall.
 
-**Status (2026-12-06):** `scripts/demo.sh` passes on kernel 7.3 (Pop!_OS
-26.04, ext4). That covers enforcement for TCP and UDP, learning with a saved
-rules file, enforcement from learned rules, and fail-open after stopping.
+## Using it
+
+```sh
+sudo phoswire install --learning --hours 8   # learn what is in use, then enforce
+phoswire status                              # no root needed to look
+phoswire list
+phoswire blocked
+phoswire connections
+sudo phoswire allow /usr/bin/firefox
+sudo phoswire remove 3
+sudo phoswire mode normal|learning|disabled
+sudo phoswire stop | start | uninstall
+```
+
+The commands and their output follow the Windows version. Differences:
+
+- **Changing things needs root; looking doesn't.** Read-only commands use
+  a socket anyone may open, as the tray will.
+- **Name lookups and DHCP are always allowed**, but only for the programs
+  that do them for everyone: systemd-resolved (and dnsmasq) for DNS, and
+  NetworkManager, systemd-networkd, dhclient or dhcpcd for DHCP. These
+  match Windows' DNS Client and DHCP rules, and `list` shows them.
+- **No service-scoped rules or version patterns.** They solve Windows
+  problems: svchost.exe, and programs that install each update into a new
+  folder.
+- **The service starts before the network does** (`network-pre.target`),
+  so nothing gets out unfiltered while the machine boots.
+
+Files: the whitelist is in `/var/lib/phoswire/config.json` (root only, same
+format as on Windows). The sockets are in `/run/phoswire`, and the log is
+in the journal (`journalctl -u phoswire`).
+
+## How a program is identified
+
+Phoswire on Windows trusts a *path*. In these hooks the kernel side can't
+cheaply get a path, so it identifies a program by its *file*: it follows
+`current->mm->exe_file->f_inode` to the inode number, the inode's
+generation, and its file system's device. The service turns each
+whitelisted path into that triple:
+
+- **Device:** `statx` gives the mount ID, and `/proc/PID/mountinfo` turns
+  it into the superblock's device, which is what the kernel sees.
+- **Generation:** read with `FS_IOC_GETVERSION`. It keeps a file that
+  happens to reuse a deleted program's inode number from inheriting its
+  rule.
+
+Because rules name paths, the service keeps the kernel's list in step with
+the disk:
+
+- **Updates:** a package update replaces the file. The whitelist is
+  resolved again every 60 s and whenever it changes. When a whitelisted
+  program's new version is blocked, it is allowed at once.
+- **Old copies:** the old version of a program that is still running after
+  an update stays allowed until it exits.
+- **Missing files:** a rule whose file is briefly missing keeps the
+  identity it had.
+
+Rust eBPF can't yet use CO-RE relocations for kernel structs, so the
+service reads the field offsets from `/sys/kernel/btf/vmlinux` at start
+(`src/btf.rs`). The same binary works on any kernel with BTF.
 
 ## Layout
 
 | Crate | What it is |
 |---|---|
 | `phoswire-ebpf` | The kernel side: four `cgroup/sock_addr` programs (`connect4/6`, `sendmsg4/6`). |
-| `phoswire-common` | Types shared by both sides (`ExeKey`, `Event`, config slots). |
-| `phoswire-poc` | Userspace: loads and attaches the programs, keeps the whitelist map up to date, prints blocks, learns. |
-
-## How a program is identified
-
-Phoswire on Windows trusts a *path*. In these hooks the kernel side can't
-cheaply get a path, so it identifies a program by its *file*: it follows
-`current->mm->exe_file->f_inode` to the inode number and its file system's
-device. Userspace turns each whitelisted path into that pair, using
-`statx` with the mount ID and then `/proc/self/mountinfo`, so the device
-number matches the kernel's.
-
-Rust eBPF can't yet use CO-RE relocations for kernel structs, so
-`phoswire-poc` reads the field offsets from `/sys/kernel/btf/vmlinux` at
-start (`src/btf.rs`) and passes them in through the `CONFIG` map. The same
-binary works on any kernel with BTF.
+| `phoswire-common` | Types shared by both sides (`ExeKey`, `Event`, config slots, rights). |
+| `phoswire` | The service and command line. `service.rs`, `config.rs`, `ipc.rs` and `conns.rs` mirror the Windows modules of the same names; `engine.rs` and `procs.rs` take the place of `wfp.rs` and `win.rs`; `systemd.rs` takes the place of the Windows service plumbing. |
 
 ## Building
 
@@ -42,47 +86,33 @@ Needs the nightly toolchain with `rust-src`, and `bpf-linker` in `PATH`:
 
 ```sh
 rustup toolchain install nightly --component rust-src
-# bpf-linker: see https://github.com/aya-rs/bpf-linker#installation, e.g.
-cargo binstall bpf-linker        # or unpack the release tarball into ~/.local/bin
+# bpf-linker: see https://github.com/aya-rs/bpf-linker#installation
 cargo build --release
+cargo test --release
 ```
 
 `AYA_BUILD_SKIP=1 cargo build` skips the eBPF part. That's useful for
-working on userspace code, but the resulting binary refuses to `run`.
+working on userspace code, but the resulting binary can't filter.
 
-## Trying it
+## Testing without risk
 
-```sh
-./target/release/phoswire-poc offsets            # no root needed
-./target/release/phoswire-poc key /usr/bin/curl  # no root needed
-./scripts/demo.sh                                # asks for sudo once
-```
+`scripts/demo.sh` runs the service in the foreground (`phoswire run
+--cgroup DIR`), attached only to a throwaway systemd scope. It keeps its
+state and sockets in temporary folders (`PHOSWIRE_STATE_DIR`,
+`PHOSWIRE_RUNTIME_DIR`), then drives it through the command line. It
+checks blocking, allowing, root-only changes, learning, program updates,
+removal, persistence across restarts and fail-open. Run it as your normal
+user; it asks for sudo once.
 
-`demo.sh` attaches only to a throwaway systemd scope, so the rest of the
-machine is never filtered. It checks enforcement (TCP and UDP), learning
-with a rules file, and that nothing stays blocked after the daemon stops.
+## Known gaps
 
-To filter the whole machine (careful: in enforce mode with an empty
-whitelist, nothing outside loopback can connect until you press Ctrl-C):
-
-```sh
-sudo ./target/release/phoswire-poc run --cgroup /sys/fs/cgroup --learn --rules rules.txt
-```
-
-## Known gaps (to address when porting the real service)
-
-- **Learning has a race.** If a process exits before the daemon reads
-  `/proc/PID/exe`, it is allowed for this run but its path is not saved.
-  Fix: record exe paths at `exec` time (a `sched_process_exec` tracepoint)
-  or keep a key→path cache.
-- **Updates change the inode.** Rules are rechecked every 30 s and the old
-  identity is kept while a file is briefly missing. Watching whitelisted
-  paths with inotify or fanotify would make this immediate.
-- **Interpreters.** Whitelisting `python3` allows every Python script.
-  systemd cgroups (`app-….scope`, Flatpak app IDs) could add a finer identity.
 - **Inbound** isn't filtered yet. The Windows version blocks inbound by
   default; that would need `cgroup/bind*` or `cgroup_skb/ingress`.
-- **Kernel sockets** (kernel WireGuard, NFS) and VM tap traffic don't go
-  through these hooks. Neither do raw sockets, or ICMP sockets used by `ping`.
-- **btrfs**: subvolumes share one superblock device and can reuse inode
-  numbers, so two files could look alike. Not an issue on ext4.
+- **Interpreters.** Whitelisting `python3` allows every Python script.
+  systemd cgroups (`app-….scope`, Flatpak app IDs) could add a finer identity.
+- **Programs that exit almost at once while learning.** If the process is
+  gone before the service can read `/proc/PID/exe`, the program is not
+  learned. It's listed in `status` as unresolved, as on Windows.
+- **Not covered by these hooks:** kernel sockets (kernel WireGuard, NFS),
+  VM tap traffic, raw sockets, and the ICMP sockets `ping` uses.
+- **Hardening:** the systemd unit doesn't drop capabilities yet.

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["phoswire-poc", "phoswire-common", "phoswire-ebpf"]
-default-members = ["phoswire-poc", "phoswire-common"]
+members = ["phoswire", "phoswire-common", "phoswire-ebpf"]
+default-members = ["phoswire", "phoswire-common"]
 
 [workspace.package]
 license = "MIT"

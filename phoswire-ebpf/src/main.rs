@@ -22,14 +22,17 @@ use aya_ebpf::{
     maps::{Array, HashMap, RingBuf},
     programs::SockAddrContext,
 };
-use phoswire_common::{cfg, hook, verdict, Event, ExeKey, AF_INET, AF_INET6, MODE_LEARN};
+use phoswire_common::{
+    AF_INET, AF_INET6, Event, ExeKey, GEN_ANY, IPPROTO_UDP, MODE_DISABLED, MODE_LEARN, allow, cfg, hook,
+    verdict,
+};
 
 const ALLOW: i32 = 1;
 const DENY: i32 = 0;
 
-/// Whitelisted executables. The value is unused.
+/// Whitelisted executables, and what each may do (`allow::*` bits).
 #[map]
-static ALLOWED: HashMap<ExeKey, u8> = HashMap::with_max_entries(8192, 0);
+static ALLOWED: HashMap<ExeKey, u8> = HashMap::with_max_entries(16384, 0);
 
 #[map]
 static CONFIG: Array<u64> = Array::with_max_entries(cfg::LEN, 0);
@@ -67,12 +70,19 @@ fn config(slot: u32) -> u64 {
 /// the IPv6 address field, even one that can never run, and vice versa.
 #[inline(always)]
 fn decide<const V6: bool>(ctx: &SockAddrContext, hook: u8) -> i32 {
+    let mode = config(cfg::MODE);
+    if mode == MODE_DISABLED {
+        return ALLOW;
+    }
+
     let sa = ctx.sock_addr;
     // Context fields must be read with plain loads of their own width; the
     // verifier rewrites them into reads of the real kernel structure.
     let (port, protocol) = unsafe {
         (core::ptr::read_volatile(&(*sa).user_port), core::ptr::read_volatile(&(*sa).protocol))
     };
+    let port = u16::from_be(port as u16);
+    let protocol = protocol as u8;
 
     let mut addr = [0u8; 16];
     let family;
@@ -103,20 +113,32 @@ fn decide<const V6: bool>(ctx: &SockAddrContext, hook: u8) -> i32 {
         Err(()) => ExeKey::default(),
     };
 
-    if key.ino != 0 && unsafe { ALLOWED.get(&key) }.is_some() {
-        return ALLOW;
+    if key.ino != 0 {
+        let rights = match unsafe { ALLOWED.get(&key) } {
+            Some(r) => *r,
+            None => {
+                let any = ExeKey { generation: GEN_ANY, ..key };
+                unsafe { ALLOWED.get(&any) }.copied().unwrap_or(0)
+            }
+        };
+        if rights & allow::ALL != 0
+            || (rights & allow::DNS != 0 && matches!(port, 53 | 853 | 5353 | 5355))
+            || (rights & allow::DHCP != 0 && protocol == IPPROTO_UDP && (port == 67 || port == 547))
+        {
+            return ALLOW;
+        }
     }
 
-    let learning = config(cfg::MODE) == MODE_LEARN && key.ino != 0;
+    let learning = mode == MODE_LEARN;
     report(Event {
         pid: (bpf_get_current_pid_tgid() >> 32) as u32,
         uid: bpf_get_current_uid_gid() as u32,
         key,
         addr,
         comm: bpf_get_current_comm().unwrap_or([0; 16]),
-        port: u16::from_be(port as u16),
+        port,
         family,
-        protocol: protocol as u8,
+        protocol,
         hook,
         verdict: if learning { verdict::LEARNED } else { verdict::BLOCKED },
         _pad: 0,
@@ -145,7 +167,8 @@ fn current_exe() -> Result<Option<ExeKey>, ()> {
     let off_ino = config(cfg::OFF_INODE_INO);
     let off_sb = config(cfg::OFF_INODE_SB);
     let off_dev = config(cfg::OFF_SB_DEV);
-    if off_mm == 0 || off_exe == 0 || off_inode == 0 || off_ino == 0 || off_sb == 0 {
+    let off_gen = config(cfg::OFF_INODE_GENERATION);
+    if off_mm == 0 || off_exe == 0 || off_inode == 0 || off_ino == 0 || off_sb == 0 || off_gen == 0 {
         return Err(());
     }
     unsafe {
@@ -160,9 +183,10 @@ fn current_exe() -> Result<Option<ExeKey>, ()> {
         }
         let inode: u64 = read(file + off_inode)?;
         let ino: u64 = read(inode + off_ino)?;
+        let generation: u32 = read(inode + off_gen)?;
         let sb: u64 = read(inode + off_sb)?;
         let dev: u32 = read(sb + off_dev)?;
-        Ok(Some(ExeKey { dev: dev as u64, ino }))
+        Ok(Some(ExeKey { dev: dev as u64, ino, generation, _pad: 0 }))
     }
 }
 

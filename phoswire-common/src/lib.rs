@@ -1,30 +1,49 @@
-//! Types shared between the eBPF programs and the userspace daemon.
+//! Types shared between the eBPF programs and the userspace service.
 //!
 //! Everything here is `#[repr(C)]` with no implicit padding, because the
 //! same bytes are read on both sides of the kernel boundary.
 
 #![no_std]
 
-/// Identity of an executable file as the kernel sees it: the device of the
-/// file system it lives on (kernel `dev_t` encoding, `MAJOR << 20 | MINOR`)
-/// and its inode number.
+/// Identity of an executable file as the kernel sees it.
 ///
 /// Phoswire on Windows trusts a path. Here the kernel side has no cheap way
 /// to get a path while a socket is connecting, so it trusts a file instead,
 /// and userspace maps whitelisted paths to their current file. Replacing the
 /// file (which is how package managers update programs) gives it a new
-/// inode, so userspace has to look the paths up again after updates.
+/// identity, so userspace looks the paths up again after updates.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct ExeKey {
+    /// Device of the file system (kernel `dev_t` encoding: `MAJOR << 20 | MINOR`).
     pub dev: u64,
     pub ino: u64,
+    /// The inode's generation number. File systems change it when an inode
+    /// number is reused, so a file that happens to get the number of a
+    /// deleted whitelisted program does not inherit its rule. `GEN_ANY`
+    /// where userspace cannot read it.
+    pub generation: u32,
+    pub _pad: u32,
+}
+
+/// Matches any generation; used for files on file systems that do not
+/// report one to userspace.
+pub const GEN_ANY: u32 = u32::MAX;
+
+/// Values of the `ALLOWED` map: what a whitelisted file may do.
+pub mod allow {
+    /// Everything (an ordinary whitelist rule).
+    pub const ALL: u8 = 1;
+    /// Name lookups only: TCP/UDP to port 53 (DNS), 853 (DNS over TLS),
+    /// 5353 (mDNS) or 5355 (LLMNR).
+    pub const DNS: u8 = 2;
+    /// DHCP only: UDP to port 67 (DHCPv4 server) or 547 (DHCPv6 server).
+    pub const DHCP: u8 = 4;
 }
 
 /// Slots of the `CONFIG` array map.
 pub mod cfg {
-    /// 0 = enforce (unknown programs are blocked), 1 = learning (unknown
-    /// programs are allowed and reported so userspace can whitelist them).
+    /// One of the `MODE_*` values.
     pub const MODE: u32 = 0;
     /// Byte offsets of kernel struct fields, found by userspace in the
     /// running kernel's BTF so the same object works on any kernel.
@@ -34,11 +53,16 @@ pub mod cfg {
     pub const OFF_INODE_INO: u32 = 4;
     pub const OFF_INODE_SB: u32 = 5;
     pub const OFF_SB_DEV: u32 = 6;
-    pub const LEN: u32 = 7;
+    pub const OFF_INODE_GENERATION: u32 = 7;
+    pub const LEN: u32 = 8;
 }
 
+/// Unknown programs are blocked and reported.
 pub const MODE_ENFORCE: u64 = 0;
+/// Unknown programs are allowed and reported, so userspace can whitelist them.
 pub const MODE_LEARN: u64 = 1;
+/// Everything is allowed and nothing is reported.
+pub const MODE_DISABLED: u64 = 2;
 
 /// Which hook saw the connection.
 pub mod hook {
@@ -55,6 +79,8 @@ pub mod verdict {
 
 pub const AF_INET: u16 = 2;
 pub const AF_INET6: u16 = 10;
+pub const IPPROTO_TCP: u8 = 6;
+pub const IPPROTO_UDP: u8 = 17;
 
 /// Sent to userspace for every connection by a program that is not on the
 /// whitelist.

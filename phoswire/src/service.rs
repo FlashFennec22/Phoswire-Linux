@@ -1,0 +1,657 @@
+//! The firewall core, and the service loop that hosts it.
+//!
+//! Structured like the Windows version's `service.rs`: a `Core` holding the
+//! configuration and the kernel side behind one mutex, fed by a thread
+//! reading kernel events, two socket threads answering requests, and a
+//! housekeeping tick.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use phoswire_common::{AF_INET6, Event, ExeKey, allow, verdict};
+
+use crate::config::{self, Config, Mode, Source};
+use crate::conns;
+use crate::engine::{self, Maps};
+use crate::ipc::{self, Blocked, Counters, Reply, Request, Status};
+use crate::procs::{self, Mounts};
+
+const MAX_BLOCKED: usize = 500;
+const MAX_UNRESOLVED: usize = 50;
+/// Learning left on this long without an end time earns a warning in `status`.
+const LEARNING_NAG_SECS: u64 = 24 * 3600;
+/// How often a failed attempt to end the learning period is repeated.
+const EXPIRE_RETRY: Duration = Duration::from_secs(30);
+/// How often the whitelist is resolved against the disk again, so that
+/// updated programs and rules whose file did not exist yet get through.
+const RULE_REFRESH: Duration = Duration::from_secs(60);
+/// The soonest the whitelist is resolved again after a whitelisted program
+/// was blocked anyway.
+const REFRESH_MIN: Duration = Duration::from_secs(10);
+const TICK: Duration = Duration::from_secs(1);
+
+/// Programs always allowed a narrow kind of traffic, as Windows' DNS Client
+/// and DHCP Client services are in the Windows version. Without them,
+/// normal mode with a fresh whitelist would leave the machine without name
+/// lookups or an address. Only those that exist are used.
+pub const ESSENTIALS: &[(&str, u8, &str)] = &[
+    ("/usr/lib/systemd/systemd-resolved", allow::DNS, "name lookups"),
+    ("/usr/sbin/dnsmasq", allow::DNS, "name lookups"),
+    ("/usr/sbin/NetworkManager", allow::DHCP, "DHCP"),
+    ("/usr/lib/systemd/systemd-networkd", allow::DHCP, "DHCP"),
+    ("/usr/sbin/dhclient", allow::DHCP, "DHCP"),
+    ("/usr/sbin/dhcpcd", allow::DHCP, "DHCP"),
+];
+
+pub fn log(msg: &str) {
+    // systemd puts stderr in the journal: `journalctl -u phoswire`.
+    eprintln!("{msg}");
+}
+
+/// What a kernel whitelist entry is there for.
+#[derive(Clone)]
+struct Origin {
+    path: String,
+    rights: u8,
+}
+
+pub struct Core {
+    cfg: Config,
+    maps: Maps,
+    /// Every entry in the kernel whitelist and where it came from.
+    keys: HashMap<ExeKey, Origin>,
+    hooks: usize,
+    cgroup: String,
+    warnings: Vec<String>,
+    unresolved: Vec<String>,
+    blocked: HashMap<String, Blocked>,
+    /// Identities seen while learning that could not be tied to a path, so
+    /// each is reported once rather than on every connection.
+    unlearnable: HashSet<ExeKey>,
+    counters: Counters,
+    /// Why the data directory cannot be trusted. While set, nothing is read
+    /// from or written to it and the configuration lives in memory only.
+    storage_problem: Option<String>,
+    /// A change was applied but deliberately not saved (see `storage_problem`).
+    unsaved: bool,
+    expire_error: Option<String>,
+    expire_retry: Option<Instant>,
+    refreshed: Instant,
+    refresh_due: bool,
+    refresh_failed: bool,
+}
+
+impl Core {
+    pub fn start(maps: Maps, cgroup: &Path) -> Result<Core, String> {
+        let mut storage_problem = None;
+        let mut cfg = match Config::secure_dir() {
+            Ok(notes) => {
+                notes.iter().for_each(|n| log(n));
+                match Config::load() {
+                    Ok(cfg) => cfg,
+                    Err(e) => {
+                        // Fail closed: an unreadable whitelist means nothing is trusted.
+                        log(&format!("config unreadable ({e}); starting with an empty whitelist"));
+                        let _ = std::fs::rename(Config::file(), Config::dir().join("config.json.bad"));
+                        Config::default()
+                    }
+                }
+            }
+            Err(e) => {
+                log(&format!("{e}; starting with an empty whitelist that will not be saved"));
+                storage_problem = Some(e);
+                Config::default()
+            }
+        };
+        if cfg.mode == Mode::Learning && cfg.learning_until.is_some_and(|t| config::now() >= t) {
+            // The period ran out while the service was down. Switch before
+            // anything is attached, so outbound is not reopened even briefly.
+            cfg.mode = Mode::Normal;
+            cfg.learning_since = None;
+            cfg.learning_until = None;
+            log("the learning period ended while the service was not running; mode set to normal");
+            if storage_problem.is_none()
+                && let Err(e) = cfg.save() {
+                    log(&format!("saving the config failed: {e}"));
+                }
+        }
+        if cfg.mode == Mode::Learning && cfg.learning_since.is_none() {
+            cfg.learning_since = Some(config::now());
+        }
+        let mut core = Core {
+            cfg,
+            maps,
+            keys: HashMap::new(),
+            hooks: 0,
+            cgroup: cgroup.display().to_string(),
+            warnings: Vec::new(),
+            unresolved: Vec::new(),
+            blocked: HashMap::new(),
+            unlearnable: HashSet::new(),
+            counters: Counters::default(),
+            storage_problem,
+            unsaved: false,
+            expire_error: None,
+            expire_retry: None,
+            refreshed: Instant::now(),
+            refresh_due: false,
+            refresh_failed: false,
+        };
+        core.reapply()?;
+        Ok(core)
+    }
+
+    pub fn attached(&mut self, hooks: usize) {
+        self.hooks = hooks;
+        log(&format!(
+            "started: mode {}, {} rules, {} kernel entries, attached to {}",
+            self.cfg.mode,
+            self.cfg.rules.len(),
+            self.keys.len(),
+            self.cgroup
+        ));
+    }
+
+    /// Pushes the mode and the whitelist into the kernel.
+    fn reapply(&mut self) -> Result<(), String> {
+        self.maps.set_mode(self.cfg.mode)?;
+        self.resolve()
+    }
+
+    /// Looks every whitelisted path up on disk and makes the kernel
+    /// whitelist match.
+    ///
+    /// A rule whose file is briefly missing (mid-update) keeps the identity
+    /// it had, as on Windows. And because an update replaces the file, a
+    /// program that was running before it is still running the old one:
+    /// identities a rule had before are kept for as long as some process
+    /// still runs them, so updating a program does not cut off the copy
+    /// that is open.
+    fn resolve(&mut self) -> Result<(), String> {
+        let mut mounts = Mounts::new();
+        let mut want: HashMap<ExeKey, Origin> = HashMap::new();
+        let mut warnings = Vec::new();
+        let grant = |want: &mut HashMap<ExeKey, Origin>, key: ExeKey, path: &str, rights: u8| {
+            want.entry(key).or_insert_with(|| Origin { path: path.to_string(), rights: 0 }).rights |= rights;
+        };
+
+        for (path, rights, _) in ESSENTIALS {
+            if let Ok(key) = procs::exe_key(Path::new(path), &mut mounts) {
+                grant(&mut want, key, path, *rights);
+            }
+        }
+        for rule in &self.cfg.rules {
+            match procs::exe_key(Path::new(&rule.path), &mut mounts) {
+                Ok(key) => grant(&mut want, key, &rule.path, allow::ALL),
+                Err(e) => {
+                    let before: Vec<ExeKey> =
+                        self.keys.iter().filter(|(_, o)| o.path == rule.path).map(|(k, _)| *k).collect();
+                    if before.is_empty() {
+                        warnings.push(format!("{e}; the rule does nothing until the file exists"));
+                    }
+                    for key in before {
+                        grant(&mut want, key, &rule.path, allow::ALL);
+                    }
+                }
+            }
+        }
+
+        let still_ruled = |path: &str| self.cfg.covers(path) || ESSENTIALS.iter().any(|(p, _, _)| *p == path);
+        let stale: Vec<(ExeKey, Origin)> = self
+            .keys
+            .iter()
+            .filter(|(k, o)| !want.contains_key(k) && still_ruled(&o.path))
+            .map(|(k, o)| (*k, o.clone()))
+            .collect();
+        if !stale.is_empty() {
+            let running = procs::running_keys(&mut mounts);
+            for (key, origin) in stale {
+                if running.contains(&key) {
+                    grant(&mut want, key, &origin.path, origin.rights);
+                }
+            }
+        }
+
+        let kernel: HashMap<ExeKey, u8> = want.iter().map(|(k, o)| (*k, o.rights)).collect();
+        let result = self.maps.apply(&kernel);
+        self.keys = want;
+        self.warnings = warnings;
+        self.refreshed = Instant::now();
+        result
+    }
+
+    /// Switches to `new`, rolling back if the kernel refuses it.
+    fn commit(&mut self, new: Config) -> Result<(), String> {
+        let old = std::mem::replace(&mut self.cfg, new);
+        if let Err(e) = self.reapply() {
+            self.cfg = old;
+            let _ = self.reapply();
+            return Err(e);
+        }
+        if self.storage_problem.is_some() {
+            self.unsaved = true;
+            return Ok(());
+        }
+        self.cfg.save().map_err(|e| format!("applied, but saving the config failed: {e}"))
+    }
+
+    pub fn handle(&mut self, req: Request) -> Reply {
+        self.unsaved = false;
+        match (self.handle_inner(req), &self.storage_problem) {
+            (Ok(Reply::Done { message }), Some(why)) if self.unsaved => Reply::Done {
+                message: format!("{message}\nnot saved, and lost when the service stops: {why}"),
+            },
+            (Ok(reply), _) => reply,
+            (Err(message), _) => Reply::Error { message },
+        }
+    }
+
+    fn learning_overdue(&self) -> bool {
+        self.cfg.mode == Mode::Learning && self.cfg.learning_until.is_some_and(|t| config::now() >= t)
+    }
+
+    fn handle_inner(&mut self, req: Request) -> Result<Reply, String> {
+        let done = |message: String| Ok(Reply::Done { message });
+        match req {
+            Request::Status => Ok(Reply::Status(self.status())),
+            Request::SetMode { mode, hours } => {
+                if hours.is_some() && mode != Mode::Learning {
+                    return Err("--hours only applies to learning mode".into());
+                }
+                if hours == Some(0) {
+                    return Err("--hours must be at least 1".into());
+                }
+                let mut new = self.cfg.clone();
+                new.mode = mode;
+                let now = config::now();
+                new.learning_since = (mode == Mode::Learning).then_some(now);
+                new.learning_until = hours.map(|h| now + u64::from(h) * 3600);
+                self.commit(new)?;
+                self.expire_error = None;
+                self.expire_retry = None;
+                if mode == Mode::Learning {
+                    self.unresolved.clear();
+                    self.unlearnable.clear();
+                }
+                log(&format!("mode set to {mode}"));
+                done(match hours {
+                    Some(h) => format!("mode: {mode} (reverts to normal in {h}h)"),
+                    None => format!("mode: {mode}"),
+                })
+            }
+            Request::Allow { path } => {
+                if !path.starts_with('/') {
+                    return Err(format!("{path}: give the full path"));
+                }
+                // Validate up front so a typo is an error, not a silent no-op.
+                procs::exe_key(Path::new(&path), &mut Mounts::new())?;
+                let mut new = self.cfg.clone();
+                let added = new.add(path.clone(), Source::Manual);
+                if !added {
+                    return done(format!("already allowed: {path}"));
+                }
+                self.commit(new)?;
+                self.blocked.retain(|_, b| b.path != path);
+                log(&format!("allowed {path}"));
+                let mut msg = format!("allowed: {path}");
+                if !config::path_protected(&path) {
+                    msg.push_str(
+                        "\nnote: users other than root can replace this file, and whatever they put there \
+                         would be allowed too",
+                    );
+                }
+                done(msg)
+            }
+            Request::Remove { path } => {
+                let index = self.cfg.find(&path).ok_or_else(|| format!("no rule for {path}"))?;
+                self.remove_at(index)
+            }
+            Request::RemoveIndex { index } => {
+                if index == 0 || index > self.cfg.rules.len() {
+                    return Err(format!("no rule #{index}"));
+                }
+                self.remove_at(index - 1)
+            }
+            Request::List => Ok(Reply::Rules { rules: self.cfg.rules.clone(), builtin: builtin() }),
+            Request::Blocked => {
+                let mut entries: Vec<Blocked> = self.blocked.values().cloned().collect();
+                entries.sort_by_key(|b| std::cmp::Reverse(b.last));
+                Ok(Reply::Blocked { entries })
+            }
+            Request::ClearBlocked => {
+                self.blocked.clear();
+                done("blocked list cleared".into())
+            }
+            // Normally answered by `answer` without the lock; kept for completeness.
+            Request::Connections => {
+                Ok(Reply::Connections { mode: self.cfg.mode, apps: conns::collect(&self.cfg.rules) })
+            }
+        }
+    }
+
+    fn status(&self) -> Status {
+        let mut warnings = self.warnings.clone();
+        if let Some(why) = &self.storage_problem {
+            warnings.push(format!("changes are not saved and will be lost when the service stops: {why}"));
+        }
+        if self.hooks == 0 {
+            warnings.push("the kernel hooks are not attached, so nothing is filtered".into());
+        }
+        if let (true, Some(e)) = (self.learning_overdue(), &self.expire_error) {
+            warnings.push(format!(
+                "the learning period is over but switching to normal failed, so outbound traffic is still open: {e}"
+            ));
+        }
+        let learning = self.cfg.mode == Mode::Learning;
+        if learning && self.cfg.learning_until.is_none() {
+            let on_for = config::now().saturating_sub(self.cfg.learning_since.unwrap_or(u64::MAX));
+            if on_for >= LEARNING_NAG_SECS {
+                warnings.push(format!(
+                    "learning mode has been on for {} day(s); outbound traffic is unfiltered until you run \
+                     `phoswire mode normal`",
+                    on_for / 86_400
+                ));
+            }
+        }
+        Status {
+            version: env!("CARGO_PKG_VERSION").into(),
+            mode: self.cfg.mode,
+            learning_since: self.cfg.learning_since.filter(|_| learning),
+            learning_until: self.cfg.learning_until.filter(|_| learning),
+            rules: self.cfg.rules.len(),
+            kernel_entries: self.maps.installed().len(),
+            hooks: self.hooks,
+            cgroup: self.cgroup.clone(),
+            warnings,
+            unresolved: self.unresolved.clone(),
+            counters: self.counters.clone(),
+        }
+    }
+
+    fn remove_at(&mut self, index: usize) -> Result<Reply, String> {
+        let mut new = self.cfg.clone();
+        let rule = new.rules.remove(index);
+        self.commit(new)?;
+        log(&format!("removed {}", rule.path));
+        Ok(Reply::Done { message: format!("removed: {}", rule.path) })
+    }
+
+    pub fn on_event(&mut self, ev: Event) {
+        let identified = ev.key != ExeKey::default();
+        if !identified {
+            self.counters.unidentified += 1;
+        }
+        let path = identified.then(|| program_of(&ev)).flatten();
+
+        if ev.verdict == verdict::LEARNED {
+            self.counters.learning_allowed += 1;
+            if self.learning_overdue() || self.unlearnable.contains(&ev.key) {
+                return;
+            }
+            match path {
+                Some((path, _)) if self.cfg.covers(&path) => {
+                    // An old copy of a whitelisted program, still running
+                    // after an update: allow it as the rule's.
+                    self.allow_key(ev.key, &path, "a replaced copy that is still running");
+                }
+                Some((path, _)) => self.learn(path, ev.key),
+                None => {
+                    self.unlearnable.insert(ev.key);
+                    let why = if identified { "exited before it could be identified" } else { "could not be identified" };
+                    self.note_unresolved(format!("{} (pid {}) -> {}: {why}", comm(&ev), ev.pid, destination(&ev)));
+                }
+            }
+            return;
+        }
+
+        self.counters.blocked += 1;
+        let subject = match &path {
+            Some((p, deleted)) if self.cfg.covers(p) => {
+                if *deleted {
+                    // The old version of a whitelisted program, replaced
+                    // while it ran (possibly before Phoswire started).
+                    self.allow_key(ev.key, p, "a replaced copy that is still running");
+                } else if procs::exe_key(Path::new(p), &mut Mounts::new()).is_ok_and(|k| k == ev.key) {
+                    // The program was updated since the whitelist was last
+                    // resolved, and this is the new version: let it through
+                    // from now on rather than at the next refresh.
+                    self.allow_key(ev.key, p, "its new version");
+                } else {
+                    // Something at a whitelisted path we cannot account
+                    // for; look at the disk again soon.
+                    self.refresh_due = true;
+                }
+                p.clone()
+            }
+            Some((p, _)) => p.clone(),
+            None => format!("{} (pid {}, program not identified)", comm(&ev), ev.pid),
+        };
+        self.record_block(subject, &ev);
+    }
+
+    fn allow_key(&mut self, key: ExeKey, path: &str, what: &str) {
+        if self.keys.contains_key(&key) {
+            return;
+        }
+        match self.maps.add(key, allow::ALL) {
+            Ok(()) => {
+                self.keys.insert(key, Origin { path: path.to_string(), rights: allow::ALL });
+                log(&format!("{path}: allowing {what}"));
+            }
+            Err(e) => log(&format!("{path}: allowing {what} failed: {e}")),
+        }
+    }
+
+    fn learn(&mut self, path: String, key: ExeKey) {
+        let mut new = self.cfg.clone();
+        if !new.add(path.clone(), Source::Learned) {
+            return;
+        }
+        match self.commit(new) {
+            Ok(()) => {
+                // The running process may be an old copy the path no longer holds.
+                self.allow_key(key, &path, "the running copy");
+                self.counters.learned += 1;
+                log(&format!("learned {path}"));
+            }
+            Err(e) => log(&format!("learning {path} failed: {e}")),
+        }
+    }
+
+    fn note_unresolved(&mut self, note: String) {
+        if self.unresolved.len() < MAX_UNRESOLVED && !self.unresolved.contains(&note) {
+            self.unresolved.push(note);
+        }
+    }
+
+    fn record_block(&mut self, subject: String, ev: &Event) {
+        let now = config::now();
+        let remote = destination(ev);
+        if let Some(entry) = self.blocked.get_mut(&subject) {
+            entry.count += 1;
+            entry.last = now;
+            entry.remote = remote;
+            entry.protocol = ev.protocol;
+            return;
+        }
+        if self.blocked.len() >= MAX_BLOCKED
+            && let Some(oldest) = self.blocked.iter().min_by_key(|(_, b)| b.last).map(|(k, _)| k.clone()) {
+                self.blocked.remove(&oldest);
+            }
+        self.blocked.insert(
+            subject.clone(),
+            Blocked { path: subject, protocol: ev.protocol, remote, count: 1, last: now },
+        );
+    }
+
+    /// Ends a learning period whose time is up, retrying if that fails.
+    fn expire_learning(&mut self) {
+        let now = Instant::now();
+        if self.expire_retry.is_some_and(|at| now < at) {
+            return;
+        }
+        let mut new = self.cfg.clone();
+        new.mode = Mode::Normal;
+        new.learning_since = None;
+        new.learning_until = None;
+        let result = self.commit(new);
+        let still_learning = self.cfg.mode == Mode::Learning;
+        match result {
+            Ok(()) => log("learning period over; mode set to normal"),
+            Err(e) => {
+                if self.expire_error.as_deref() != Some(e.as_str()) {
+                    log(&format!("ending the learning period: {e}"));
+                }
+                self.expire_error = Some(e);
+            }
+        }
+        if !still_learning {
+            self.expire_error = None;
+        }
+        self.expire_retry = still_learning.then(|| now + EXPIRE_RETRY);
+    }
+
+    /// Housekeeping, called every second.
+    pub fn tick(&mut self) {
+        if self.learning_overdue() {
+            self.expire_learning();
+        }
+        let since = self.refreshed.elapsed();
+        if since < RULE_REFRESH && !(self.refresh_due && since >= REFRESH_MIN) {
+            return;
+        }
+        self.refresh_due = false;
+        let before: HashSet<ExeKey> = self.keys.keys().copied().collect();
+        match self.resolve() {
+            Ok(()) => {
+                if self.keys.keys().copied().collect::<HashSet<_>>() != before {
+                    log("whitelisted programs changed on disk; kernel whitelist updated");
+                }
+                self.refresh_failed = false;
+            }
+            Err(e) => {
+                if !self.refresh_failed {
+                    log(&format!("updating the kernel whitelist failed: {e}"));
+                }
+                self.refresh_failed = true;
+            }
+        }
+    }
+}
+
+/// The built-in rules that apply on this machine, for `list`.
+fn builtin() -> Vec<String> {
+    ESSENTIALS
+        .iter()
+        .filter(|(p, _, _)| Path::new(p).exists())
+        .map(|(p, _, what)| format!("{p} ({what} only)"))
+        .collect()
+}
+
+/// The path of the program that made a connection, if the process is still
+/// running it, and whether that file has since been replaced.
+fn program_of(ev: &Event) -> Option<(String, bool)> {
+    let (path, deleted) = procs::process_exe(ev.pid)?;
+    // The pid may have exec'd something else, or been reused, since.
+    (procs::pid_exe_key(ev.pid, &mut Mounts::new())? == ev.key).then_some((path, deleted))
+}
+
+fn comm(ev: &Event) -> String {
+    String::from_utf8_lossy(ev.comm.split(|&b| b == 0).next().unwrap_or_default()).into_owned()
+}
+
+fn destination(ev: &Event) -> String {
+    let ip: std::net::IpAddr = if ev.family == AF_INET6 {
+        Ipv6Addr::from(ev.addr).into()
+    } else {
+        Ipv4Addr::new(ev.addr[0], ev.addr[1], ev.addr[2], ev.addr[3]).into()
+    };
+    SocketAddr::new(ip, ev.port).to_string()
+}
+
+/// Answers a request from either socket. Listing connections reads every
+/// process's open files, which is slow next to everything else, so it is
+/// done on a copy of the rules rather than while holding up events.
+fn answer(core: &Mutex<Core>, req: Request) -> Reply {
+    match req {
+        Request::Connections => {
+            let (mode, rules) = {
+                let core = core.lock().unwrap();
+                (core.cfg.mode, core.cfg.rules.clone())
+            };
+            Reply::Connections { mode, apps: conns::collect(&rules) }
+        }
+        req => core.lock().unwrap().handle(req),
+    }
+}
+
+/// Runs the firewall on `cgroup` until SIGTERM or SIGINT. `ready` is called
+/// once the hooks are attached and requests are being answered.
+pub fn run(cgroup: &Path, ready: impl FnOnce()) -> Result<(), String> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("the firewall needs root".into());
+    }
+    if ipc::request(&Request::Status).is_ok() {
+        return Err("Phoswire is already running".into());
+    }
+    // Handle the stop signals on this thread alone: block them here before
+    // any other thread exists (threads inherit the mask), then wait below.
+    let signals = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+
+    ipc::prepare_runtime_dir()?;
+    let control = ipc::bind(&ipc::control_path(), 0o600)?;
+    let view = ipc::bind(&ipc::view_path(), 0o666)?;
+
+    let (mut ebpf, maps, mut events) = engine::load()?;
+    // The whitelist goes into the kernel before the hooks are attached, so
+    // nothing allowed is blocked in between.
+    let core = Arc::new(Mutex::new(Core::start(maps, cgroup)?));
+    let hooks = engine::attach(&mut ebpf, cgroup)?;
+    core.lock().unwrap().attached(hooks);
+
+    let c = core.clone();
+    std::thread::spawn(move || {
+        loop {
+            let mut batch = Vec::new();
+            events.wait(Duration::from_secs(1), |ev| batch.push(ev));
+            if !batch.is_empty() {
+                let mut core = c.lock().unwrap();
+                batch.into_iter().for_each(|ev| core.on_event(ev));
+            }
+        }
+    });
+    let c = core.clone();
+    std::thread::spawn(move || ipc::serve(control, false, |req| answer(&c, req)));
+    let c = core.clone();
+    // On a thread of its own, so that a viewer can never hold up the control socket.
+    std::thread::spawn(move || ipc::serve(view, true, |req| answer(&c, req)));
+    let c = core.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(TICK);
+            c.lock().unwrap().tick();
+        }
+    });
+
+    ready();
+    let mut sig = 0;
+    unsafe { libc::sigwait(&signals, &mut sig) };
+
+    // Detach before anything else, so that nothing is filtered by a half-
+    // stopped service.
+    drop(ebpf);
+    let _ = std::fs::remove_file(ipc::control_path());
+    let _ = std::fs::remove_file(ipc::view_path());
+    log("stopped; nothing is filtered by Phoswire now");
+    Ok(())
+}
