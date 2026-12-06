@@ -1,0 +1,13 @@
+[package]
+name = "phoswire-ebpf"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+phoswire-common = { path = "../phoswire-common" }
+aya-ebpf = { workspace = true }
+
+[[bin]]
+name = "phoswire-ebpf"
+path = "src/main.rs"

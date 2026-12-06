@@ -1,0 +1,17 @@
+[package]
+name = "phoswire-poc"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+phoswire-common = { path = "../phoswire-common", features = ["user"] }
+anyhow = { workspace = true, default-features = true }
+aya = { workspace = true }
+libc = { workspace = true }
+
+[build-dependencies]
+anyhow = { workspace = true }
+aya-build = { workspace = true }
+cargo_metadata = { workspace = true }
+phoswire-ebpf = { path = "../phoswire-ebpf" }
