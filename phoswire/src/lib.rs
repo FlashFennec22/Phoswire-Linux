@@ -8,6 +8,7 @@ pub mod config;
 pub mod conns;
 pub mod engine;
 pub mod ipc;
+pub mod patterns;
 pub mod procs;
 pub mod service;
 pub mod systemd;

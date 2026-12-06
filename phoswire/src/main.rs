@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 
 use phoswire::config::{self, Mode, Source};
 use phoswire::ipc::{self, Reply, Request};
-use phoswire::{engine, procs, service, systemd};
+use phoswire::{engine, patterns, procs, service, systemd};
 
 #[derive(Parser)]
 #[command(name = "phoswire", version, about = "Zero-trust application firewall that works alongside the system firewall")]
@@ -44,7 +44,13 @@ enum Command {
         hours: Option<u32>,
     },
     /// Whitelist a program (root)
-    Allow { path: String },
+    Allow {
+        path: String,
+        /// For a program with a version in its path (`.../versions/2.1.337`,
+        /// `/opt/app-1.2.3/bin/app`), allow only this version instead of every version
+        #[arg(long)]
+        exact: bool,
+    },
     /// Remove a rule by path or by its number from `list` (root)
     Remove { target: String },
     /// List the whitelist
@@ -100,13 +106,13 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::Status => Request::Status,
         Command::Mode { mode, hours } => Request::SetMode { mode, hours },
-        Command::Allow { path } => {
+        Command::Allow { path, exact } => {
             let resolved = procs::resolve_path(&path)?;
             let given = std::path::absolute(&path).map_err(|e| format!("{path}: {e}"))?;
             if given != std::path::Path::new(&resolved) {
                 println!("note: {path} is a link to {resolved}; the rule is for that file");
             }
-            Request::Allow { path: resolved }
+            Request::Allow { path: resolved, exact }
         }
         Command::Remove { target } => match target.parse::<usize>() {
             Ok(index) => Request::RemoveIndex { index },
@@ -195,7 +201,12 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                     Source::Manual => "manual",
                     Source::Learned => "learned",
                 }];
-                if !config::path_protected(&r.path) {
+                if patterns::is_pattern(&r.path) {
+                    tags.push("any version");
+                } else if r.exact {
+                    tags.push("this version only");
+                }
+                if !config::rule_protected(&r.path) {
                     tags.push("unprotected path");
                     unprotected = true;
                 }
@@ -212,6 +223,11 @@ fn print_reply(reply: Reply) -> Result<(), String> {
                 println!();
                 println!("Rules trust what is at a path. \"unprotected path\" marks a rule whose file, or a folder above");
                 println!("it, users other than root may change: whatever they put there would be allowed as well.");
+            }
+            if rules.iter().any(|r| patterns::is_pattern(&r.path)) {
+                println!();
+                println!("A `*` in a rule stands for a version number: the rule follows a program that installs each");
+                println!("update under a new name.");
             }
         }
         Reply::Blocked { entries } => {

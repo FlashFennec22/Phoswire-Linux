@@ -11,6 +11,8 @@ use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
 
+use crate::patterns::{self, is_pattern, path_matches};
+
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/phoswire";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -43,11 +45,14 @@ pub enum Source {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rule {
-    /// Full path of the executable.
+    /// Full path of the executable, or a version pattern (`.../versions/*`).
     pub path: String,
     pub source: Source,
     /// Unix seconds.
     pub added: u64,
+    /// Never turn this rule into a version pattern (`allow --exact`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,17 +164,59 @@ impl Config {
         self.rules.iter().position(|r| r.path == path)
     }
 
+    /// Like `find`, but a concrete path also finds the version pattern that
+    /// covers it.
+    pub fn find_matching(&self, path: &str) -> Option<usize> {
+        self.find(path).or_else(|| self.rules.iter().position(|r| path_matches(&r.path, path)))
+    }
+
+    /// True when `path` is allowed by a rule: exactly, or as a version of a
+    /// pattern.
     pub fn covers(&self, path: &str) -> bool {
-        self.find(path).is_some()
+        self.rules.iter().any(|r| path_matches(&r.path, path))
     }
 
     /// Adds a rule; returns false if there already was one for `path`.
     pub fn add(&mut self, path: String, source: Source) -> bool {
-        if self.covers(&path) {
+        if self.find(&path).is_some() {
             return false;
         }
-        self.rules.push(Rule { path, source, added: now() });
+        self.rules.push(Rule { path, source, added: now(), exact: false });
         true
+    }
+
+    /// Turns every rule `versioned` has a pattern for into that pattern, and
+    /// merges rules that end up the same. Returns `(old, new)` for each rule
+    /// changed.
+    pub fn generalize(&mut self, versioned: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+        let mut changed = Vec::new();
+        for rule in self.rules.iter_mut().filter(|r| !r.exact && !is_pattern(&r.path)) {
+            if let Some(pattern) = versioned(&rule.path) {
+                changed.push((std::mem::replace(&mut rule.path, pattern), rule.path.clone()));
+            }
+        }
+        if !changed.is_empty() {
+            self.merge_duplicates();
+        }
+        changed
+    }
+
+    /// Folds rules for the same path into the first of them: a rule added by
+    /// hand stays one, and the earliest date is kept.
+    fn merge_duplicates(&mut self) {
+        let mut merged: Vec<Rule> = Vec::with_capacity(self.rules.len());
+        for rule in std::mem::take(&mut self.rules) {
+            match merged.iter_mut().find(|m| m.exact == rule.exact && m.path == rule.path) {
+                Some(m) => {
+                    if rule.source == Source::Manual {
+                        m.source = Source::Manual;
+                    }
+                    m.added = m.added.min(rule.added);
+                }
+                None => merged.push(rule),
+            }
+        }
+        self.rules = merged;
     }
 }
 
@@ -195,6 +242,18 @@ pub fn path_protected(path: &str) -> bool {
     true
 }
 
+/// `path_protected` for a rule. A version pattern is protected when only
+/// root can add versions where the wildcard is, and every version found
+/// now is protected itself.
+pub fn rule_protected(path: &str) -> bool {
+    if !is_pattern(path) {
+        return path_protected(path);
+    }
+    let Some((dir, _, _)) = patterns::split_pattern(path) else { return false };
+    path_protected(dir)
+        && patterns::expand_pattern(path).is_ok_and(|(found, _)| found.iter().all(|p| path_protected(p)))
+}
+
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -212,6 +271,39 @@ mod tests {
         assert_eq!(cfg.find("/usr/bin/wget"), Some(1));
         // Linux paths are case-sensitive, unlike Windows ones.
         assert!(!cfg.covers("/usr/bin/CURL"));
+    }
+
+    fn rule(path: &str, source: Source, added: u64) -> Rule {
+        Rule { path: path.into(), source, added, exact: false }
+    }
+
+    #[test]
+    fn generalizing_merges_versions_and_respects_exact_rules() {
+        let claude = "/home/a/.local/share/claude/versions";
+        let mut pinned = rule("/opt/pinned/1.0.0/pin", Source::Manual, 1);
+        pinned.exact = true;
+        let mut cfg = Config {
+            rules: vec![
+                rule(&format!("{claude}/2.1.336"), Source::Learned, 20),
+                rule("/usr/bin/curl", Source::Learned, 5),
+                rule(&format!("{claude}/2.1.337"), Source::Manual, 30),
+                pinned,
+            ],
+            ..Config::default()
+        };
+        let changed = cfg.generalize(patterns::version_pattern);
+        assert_eq!(changed.len(), 2);
+        assert_eq!(cfg.rules.len(), 3);
+        let r = &cfg.rules[0];
+        assert_eq!(r.path, format!("{claude}/*"));
+        assert!(r.source == Source::Manual && r.added == 20);
+        assert!(cfg.rules[2].exact && !is_pattern(&cfg.rules[2].path));
+        // Later versions are covered and found through the pattern.
+        assert!(cfg.covers(&format!("{claude}/2.1.338")));
+        assert_eq!(cfg.find_matching(&format!("{claude}/2.1.338")), Some(0));
+        assert!(!cfg.covers("/opt/pinned/1.0.1/pin"));
+        // Patterns and exact rules are left alone the second time round.
+        assert!(cfg.generalize(patterns::version_pattern).is_empty());
     }
 
     #[test]

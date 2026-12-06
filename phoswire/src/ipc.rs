@@ -49,7 +49,12 @@ pub enum Request {
         #[serde(default)]
         hours: Option<u32>,
     },
-    Allow { path: String },
+    Allow {
+        path: String,
+        /// Trust only this version of a program with a version in its path.
+        #[serde(default)]
+        exact: bool,
+    },
     Remove { path: String },
     RemoveIndex { index: usize },
     List,
@@ -240,7 +245,7 @@ mod tests {
     fn only_requests_that_change_nothing_are_read_only() {
         assert!(Request::Status.read_only());
         assert!(Request::Connections.read_only());
-        assert!(!Request::Allow { path: "/x".into() }.read_only());
+        assert!(!Request::Allow { path: "/x".into(), exact: false }.read_only());
         assert!(!Request::SetMode { mode: Mode::Learning, hours: None }.read_only());
         assert!(!Request::ClearBlocked.read_only());
     }

@@ -113,6 +113,18 @@ if grep -q '^ok$' "$WORK/old.out"; then echo "  PASS  old copy after update: ok"
 else echo "  FAIL  old copy after update: blocked"; sed 's/^/        /' "$WORK/old.out"; FAILED=1; fi
 expect ok "new copy after update" "$WORK/py" -c "import socket; socket.create_connection(('1.1.1.1', 443), 5)"
 
+echo; echo "=== 5b. Programs that install each version under a new name (like Claude Code)"
+mkdir -p "$WORK/versions"
+cp "$(readlink -f /usr/bin/python3)" "$WORK/versions/1.0.0"
+pw allow "$WORK/versions/1.0.0"
+expect ok "version 1.0.0" "$WORK/versions/1.0.0" -c "import socket; socket.create_connection(('1.1.1.1', 443), 5)"
+cp "$WORK/versions/1.0.0" "$WORK/versions/1.0.1"
+sleep 1.5   # the service notices the folder changed within a second
+expect ok "version 1.0.1, new since the rule" "$WORK/versions/1.0.1" -c "import socket; socket.create_connection(('1.1.1.1', 443), 5)"
+cp "$WORK/versions/1.0.0" "$WORK/versions/notaversion"
+sleep 1.5
+expect blocked "a file that is not a version" "$WORK/versions/notaversion" -c "import socket; socket.create_connection(('1.1.1.1', 443), 5)"
+
 echo; echo "=== 6. Removing a rule"
 pw remove /usr/bin/curl
 expect blocked "curl" "${CURL[@]}"

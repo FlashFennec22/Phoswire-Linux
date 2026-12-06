@@ -33,9 +33,16 @@ The commands and their output follow the Windows version. Differences:
   that do them for everyone: systemd-resolved (and dnsmasq) for DNS, and
   NetworkManager, systemd-networkd, dhclient or dhcpcd for DHCP. These
   match Windows' DNS Client and DHCP rules, and `list` shows them.
-- **No service-scoped rules or version patterns.** They solve Windows
-  problems: svchost.exe, and programs that install each update into a new
-  folder.
+- **Version patterns cover files as well as folders.** As on Windows, a
+  rule for a program with a version number in its path follows it across
+  updates: `/opt/app/app-1.2.3/bin/app` becomes `/opt/app/app-*/bin/app`.
+  On Linux a file whose whole name is a version qualifies too, so Claude
+  Code's `~/.local/share/claude/versions/2.1.337` becomes `.../versions/*`.
+  Unlike on Windows, patterns are also made where users other than root
+  can add versions; `list` marks those "unprotected path". `allow --exact`
+  keeps a rule to the one version given.
+- **No service-scoped rules.** They exist for svchost.exe, which Linux
+  doesn't have.
 - **The service starts before the network does** (`network-pre.target`),
   so nothing gets out unfiltered while the machine boots.
 
@@ -60,8 +67,9 @@ whitelisted path into that triple:
 Because rules name paths, the service keeps the kernel's list in step with
 the disk:
 
-- **Updates:** a package update replaces the file. The whitelist is
-  resolved again every 60 s and whenever it changes. When a whitelisted
+- **Updates:** a package update replaces the file. The service checks
+  each rule's folder every second, and resolves the whitelist again as
+  soon as one changes (and every 60 s regardless). When a whitelisted
   program's new version is blocked, it is allowed at once.
 - **Old copies:** the old version of a program that is still running after
   an update stays allowed until it exits.

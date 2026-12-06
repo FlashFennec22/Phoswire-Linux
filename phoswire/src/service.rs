@@ -8,9 +8,9 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use phoswire_common::{AF_INET6, Event, ExeKey, allow, verdict};
 
@@ -18,6 +18,7 @@ use crate::config::{self, Config, Mode, Source};
 use crate::conns;
 use crate::engine::{self, Maps};
 use crate::ipc::{self, Blocked, Counters, Reply, Request, Status};
+use crate::patterns::{self, is_pattern, path_matches};
 use crate::procs::{self, Mounts};
 
 const MAX_BLOCKED: usize = 500;
@@ -46,6 +47,12 @@ pub const ESSENTIALS: &[(&str, u8, &str)] = &[
     ("/usr/sbin/dhclient", allow::DHCP, "DHCP"),
     ("/usr/sbin/dhcpcd", allow::DHCP, "DHCP"),
 ];
+
+/// The version pattern to trust in place of `path`, if `path` has a version
+/// in its name (see `patterns::version_pattern`).
+fn versioned(path: &str) -> Option<String> {
+    patterns::version_pattern(path)
+}
 
 pub fn log(msg: &str) {
     // systemd puts stderr in the journal: `journalctl -u phoswire`.
@@ -84,6 +91,10 @@ pub struct Core {
     expire_error: Option<String>,
     expire_retry: Option<Instant>,
     refreshed: Instant,
+    /// When each folder holding a whitelisted program was last changed, as
+    /// of the last resolve. A change (an update adding or replacing a file)
+    /// makes the next tick resolve again.
+    watched: HashMap<PathBuf, Option<SystemTime>>,
     refresh_due: bool,
     refresh_failed: bool,
 }
@@ -125,6 +136,16 @@ impl Core {
         if cfg.mode == Mode::Learning && cfg.learning_since.is_none() {
             cfg.learning_since = Some(config::now());
         }
+        // Rules from before version patterns existed follow the program
+        // from now on.
+        let generalized = cfg.generalize(versioned);
+        for (old, new) in &generalized {
+            log(&format!("{old} now covers every version: {new}"));
+        }
+        if !generalized.is_empty() && storage_problem.is_none()
+            && let Err(e) = cfg.save() {
+                log(&format!("saving the config failed: {e}"));
+            }
         let mut core = Core {
             cfg,
             maps,
@@ -141,6 +162,7 @@ impl Core {
             expire_error: None,
             expire_retry: None,
             refreshed: Instant::now(),
+            watched: HashMap::new(),
             refresh_due: false,
             refresh_failed: false,
         };
@@ -187,23 +209,54 @@ impl Core {
                 grant(&mut want, key, path, *rights);
             }
         }
+        let mut watched = HashMap::new();
         for rule in &self.cfg.rules {
-            match procs::exe_key(Path::new(&rule.path), &mut mounts) {
-                Ok(key) => grant(&mut want, key, &rule.path, allow::ALL),
-                Err(e) => {
+            let files = match is_pattern(&rule.path) {
+                false => Ok(vec![rule.path.clone()]),
+                true => match patterns::expand_pattern(&rule.path) {
+                    Ok((found, more)) => {
+                        if more {
+                            warnings.push(format!(
+                                "{} matches more than {} versions; only the {} highest are allowed",
+                                rule.path,
+                                patterns::MAX_VERSIONS,
+                                patterns::MAX_VERSIONS
+                            ));
+                        }
+                        Ok(found)
+                    }
+                    Err(e) => Err(format!("{}: {e}", rule.path)),
+                },
+            };
+            let keys: Result<Vec<ExeKey>, String> = files
+                .and_then(|f| f.iter().map(|p| procs::exe_key(Path::new(p), &mut mounts)).collect());
+            match keys {
+                Ok(keys) if !keys.is_empty() => {
+                    keys.into_iter().for_each(|key| grant(&mut want, key, &rule.path, allow::ALL));
+                }
+                result => {
+                    // Missing (perhaps mid-update): keep what the rule had.
                     let before: Vec<ExeKey> =
                         self.keys.iter().filter(|(_, o)| o.path == rule.path).map(|(k, _)| *k).collect();
                     if before.is_empty() {
-                        warnings.push(format!("{e}; the rule does nothing until the file exists"));
+                        let why = result.err().unwrap_or_else(|| format!("{}: no version found", rule.path));
+                        warnings.push(format!("{why}; the rule does nothing until the file exists"));
                     }
                     for key in before {
                         grant(&mut want, key, &rule.path, allow::ALL);
                     }
                 }
             }
+            if let Some(dir) = watched_dir(&rule.path) {
+                let mtime = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+                watched.insert(dir, mtime);
+            }
         }
+        self.watched = watched;
 
-        let still_ruled = |path: &str| self.cfg.covers(path) || ESSENTIALS.iter().any(|(p, _, _)| *p == path);
+        let still_ruled = |path: &str| {
+            self.cfg.find(path).is_some() || self.cfg.covers(path) || ESSENTIALS.iter().any(|(p, _, _)| *p == path)
+        };
         let stale: Vec<(ExeKey, Origin)> = self
             .keys
             .iter()
@@ -285,23 +338,38 @@ impl Core {
                     None => format!("mode: {mode}"),
                 })
             }
-            Request::Allow { path } => {
+            Request::Allow { path, exact } => {
                 if !path.starts_with('/') {
                     return Err(format!("{path}: give the full path"));
                 }
                 // Validate up front so a typo is an error, not a silent no-op.
                 procs::exe_key(Path::new(&path), &mut Mounts::new())?;
                 let names = std::fs::metadata(&path).map(|m| m.nlink()).unwrap_or(1);
+                let target = match exact {
+                    true => path.clone(),
+                    false => versioned(&path).unwrap_or_else(|| path.clone()),
+                };
                 let mut new = self.cfg.clone();
-                let added = new.add(path.clone(), Source::Manual);
-                if !added {
-                    return done(format!("already allowed: {path}"));
+                let added = new.add(target.clone(), Source::Manual);
+                if exact {
+                    if let Some(i) = new.find(&target) {
+                        new.rules[i].exact = true;
+                    }
+                } else {
+                    // Fold rules for other single versions into the pattern.
+                    new.generalize(versioned);
+                }
+                if !added && !exact {
+                    return done(format!("already allowed: {target}"));
                 }
                 self.commit(new)?;
-                self.blocked.retain(|_, b| b.path != path);
-                log(&format!("allowed {path}"));
-                let mut msg = format!("allowed: {path}");
-                if !config::path_protected(&path) {
+                self.blocked.retain(|_, b| !path_matches(&target, &b.path));
+                log(&format!("allowed {target}"));
+                let mut msg = match is_pattern(&target) {
+                    true => format!("allowed: {target}\n(any version of it; `allow --exact` allows only the one given)"),
+                    false => format!("allowed: {target}"),
+                };
+                if !config::rule_protected(&target) {
                     msg.push_str(
                         "\nnote: users other than root can replace this file, and whatever they put there \
                          would be allowed too",
@@ -319,7 +387,7 @@ impl Core {
                 done(msg)
             }
             Request::Remove { path } => {
-                let index = self.cfg.find(&path).ok_or_else(|| format!("no rule for {path}"))?;
+                let index = self.cfg.find_matching(&path).ok_or_else(|| format!("no rule for {path}"))?;
                 self.remove_at(index)
             }
             Request::RemoveIndex { index } => {
@@ -477,7 +545,8 @@ impl Core {
 
     fn learn(&mut self, path: String, key: ExeKey) {
         let mut new = self.cfg.clone();
-        if !new.add(path.clone(), Source::Learned) {
+        let target = versioned(&path).unwrap_or_else(|| path.clone());
+        if !new.add(target.clone(), Source::Learned) {
             return;
         }
         match self.commit(new) {
@@ -486,9 +555,9 @@ impl Core {
                 self.allow_key(key, &path, "the running copy");
                 self.unresolved.retain(|(k, _)| *k != key);
                 self.counters.learned += 1;
-                log(&format!("learned {path}"));
+                log(&format!("learned {target}"));
             }
-            Err(e) => log(&format!("learning {path} failed: {e}")),
+            Err(e) => log(&format!("learning {target} failed: {e}")),
         }
     }
 
@@ -553,7 +622,11 @@ impl Core {
             self.expire_learning();
         }
         let since = self.refreshed.elapsed();
-        if since < RULE_REFRESH && !(self.refresh_due && since >= REFRESH_MIN) {
+        let changed_on_disk = self
+            .watched
+            .iter()
+            .any(|(dir, then)| std::fs::metadata(dir).and_then(|m| m.modified()).ok() != *then);
+        if since < RULE_REFRESH && !(self.refresh_due && since >= REFRESH_MIN) && !changed_on_disk {
             return;
         }
         self.refresh_due = false;
@@ -572,6 +645,15 @@ impl Core {
                 self.refresh_failed = true;
             }
         }
+    }
+}
+
+/// The folder whose changes may mean a rule's file was added or replaced:
+/// where the versions of a pattern are, or the folder holding a file.
+fn watched_dir(rule_path: &str) -> Option<PathBuf> {
+    match patterns::split_pattern(rule_path) {
+        Some((dir, _, _)) => Some(PathBuf::from(dir)),
+        None => Path::new(rule_path).parent().map(Path::to_path_buf),
     }
 }
 
