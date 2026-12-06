@@ -67,11 +67,10 @@ pub struct Core {
     hooks: usize,
     cgroup: String,
     warnings: Vec<String>,
-    unresolved: Vec<String>,
+    /// Programs seen while learning that could not be tied to a path,
+    /// one note per file, dropped once the file is learned after all.
+    unresolved: Vec<(ExeKey, String)>,
     blocked: HashMap<String, Blocked>,
-    /// Identities seen while learning that could not be tied to a path, so
-    /// each is reported once rather than on every connection.
-    unlearnable: HashSet<ExeKey>,
     /// The path each identity was last seen running from. A process that
     /// is blocked often gives up and exits before its later events are
     /// handled; this still names its program then.
@@ -135,7 +134,6 @@ impl Core {
             warnings: Vec::new(),
             unresolved: Vec::new(),
             blocked: HashMap::new(),
-            unlearnable: HashSet::new(),
             seen: HashMap::new(),
             counters: Counters::default(),
             storage_problem,
@@ -280,7 +278,6 @@ impl Core {
                 self.expire_retry = None;
                 if mode == Mode::Learning {
                     self.unresolved.clear();
-                    self.unlearnable.clear();
                 }
                 log(&format!("mode set to {mode}"));
                 done(match hours {
@@ -382,7 +379,7 @@ impl Core {
             hooks: self.hooks,
             cgroup: self.cgroup.clone(),
             warnings,
-            unresolved: self.unresolved.clone(),
+            unresolved: self.unresolved.iter().map(|(_, note)| note.clone()).collect(),
             counters: self.counters.clone(),
         }
     }
@@ -404,7 +401,7 @@ impl Core {
 
         if ev.verdict == verdict::LEARNED {
             self.counters.learning_allowed += 1;
-            if self.learning_overdue() || self.unlearnable.contains(&ev.key) {
+            if self.learning_overdue() {
                 return;
             }
             match path {
@@ -414,10 +411,12 @@ impl Core {
                     self.allow_key(ev.key, &path, "a replaced copy that is still running");
                 }
                 Some((path, _)) => self.learn(path, ev.key),
+                // Tried again on the file's next connection, which may come
+                // from a process that lives long enough to be looked at.
                 None => {
-                    self.unlearnable.insert(ev.key);
                     let why = if identified { "exited before it could be identified" } else { "could not be identified" };
-                    self.note_unresolved(format!("{} (pid {}) -> {}: {why}", comm(&ev), ev.pid, destination(&ev)));
+                    let note = format!("{} (pid {}) -> {}: {why}", comm(&ev), ev.pid, destination(&ev));
+                    self.note_unresolved(ev.key, note);
                 }
             }
             return;
@@ -485,6 +484,7 @@ impl Core {
             Ok(()) => {
                 // The running process may be an old copy the path no longer holds.
                 self.allow_key(key, &path, "the running copy");
+                self.unresolved.retain(|(k, _)| *k != key);
                 self.counters.learned += 1;
                 log(&format!("learned {path}"));
             }
@@ -492,9 +492,11 @@ impl Core {
         }
     }
 
-    fn note_unresolved(&mut self, note: String) {
-        if self.unresolved.len() < MAX_UNRESOLVED && !self.unresolved.contains(&note) {
-            self.unresolved.push(note);
+    fn note_unresolved(&mut self, key: ExeKey, note: String) {
+        // Unidentified processes (an all-zero key) are each worth a note.
+        let known = key != ExeKey::default() && self.unresolved.iter().any(|(k, _)| *k == key);
+        if self.unresolved.len() < MAX_UNRESOLVED && !known && !self.unresolved.iter().any(|(_, n)| *n == note) {
+            self.unresolved.push((key, note));
         }
     }
 
