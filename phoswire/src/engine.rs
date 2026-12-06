@@ -13,7 +13,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use aya::Ebpf;
-use aya::maps::{Array, HashMap, MapData, RingBuf};
+use aya::maps::{Array, HashMap, MapData, RingBuf, SkStorage};
 use aya::programs::{CgroupSkb, CgroupSkbAttachType, CgroupSock, CgroupSockAddr, links::CgroupAttachMode};
 use phoswire_common::{Event, ExeKey, MODE_DISABLED, MODE_ENFORCE, MODE_LEARN, SockOwner, cfg};
 
@@ -28,13 +28,12 @@ const SOCK: [&str; 2] = ["phoswire_sock_create", "phoswire_sock_release"];
 const INGRESS: &str = "phoswire_ingress";
 
 // From the kernel's asm-generic/socket.h; not in the libc crate.
-const SO_COOKIE: libc::c_int = 57;
 const SO_NETNS_COOKIE: libc::c_int = 71;
 
 /// The maps the service changes while running.
 pub struct Maps {
     config: Array<MapData, u64>,
-    owners: HashMap<MapData, u64, SockOwner>,
+    owners: SkStorage<MapData, SockOwner>,
     allowed: HashMap<MapData, ExeKey, u8>,
     /// What is in `allowed` right now.
     installed: StdHashMap<ExeKey, u8>,
@@ -79,7 +78,7 @@ pub fn load() -> Result<(Ebpf, Maps, Events), String> {
     if let Some(cookie) = own_netns_cookie() {
         config.set(cfg::NETNS_COOKIE, &cookie, 0).map_err(|e| e.to_string())?;
     }
-    let owners = HashMap::try_from(take(&mut ebpf, "SOCK_OWNER")?).map_err(|e| e.to_string())?;
+    let owners = SkStorage::try_from(take(&mut ebpf, "SOCK_OWNER")?).map_err(|e| e.to_string())?;
     let allowed = HashMap::try_from(take(&mut ebpf, "ALLOWED")?).map_err(|e| e.to_string())?;
     let events = RingBuf::try_from(take(&mut ebpf, "EVENTS")?).map_err(|e| e.to_string())?;
 
@@ -213,10 +212,10 @@ impl Maps {
 
     /// Records the owner of a socket that existed before the service
     /// started (and so before the creation hook was there to see it).
-    /// `fd` is a copy of the socket in this process.
-    pub fn record_owner(&mut self, fd: libc::c_int, owner: SockOwner) -> Result<(), String> {
-        let cookie = sockopt_u64(fd, SO_COOKIE).ok_or("cannot read the socket's cookie")?;
-        self.owners.insert(&cookie, &owner, 0).map_err(|e| e.to_string())
+    /// `socket` is a copy of the socket in this process; the record goes
+    /// with the socket, not with this copy.
+    pub fn record_owner(&mut self, socket: &impl AsRawFd, owner: SockOwner) -> Result<(), String> {
+        self.owners.insert(socket, &owner, 0).map_err(|e| e.to_string())
     }
 }
 

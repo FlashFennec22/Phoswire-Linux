@@ -81,17 +81,16 @@ pub fn pid_exe_key(pid: u32, mounts: &mut Mounts) -> Option<ExeKey> {
 }
 
 fn key_at(path: &Path, ns_of: &str, mounts: &mut Mounts) -> Result<ExeKey, String> {
-    // Open first and ask everything of the open file, so that the inode and
-    // the generation are sure to come from the same file.
-    let file: Option<OwnedFd> = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-        .ok()
-        .map(OwnedFd::from);
+    // Pin the file with an O_PATH handle (which opens nothing) and ask
+    // everything of it, so that the inode and the generation are sure to
+    // come from the same file. Only once it is known to be a regular file
+    // is it opened for real: the path may be one someone else chose, and
+    // opening a FIFO or a device as root can block or have side effects.
+    let pinned: Option<OwnedFd> =
+        fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(path).ok().map(OwnedFd::from);
     let mut stx: libc::statx = unsafe { std::mem::zeroed() };
     let mask = libc::STATX_TYPE | libc::STATX_INO | libc::STATX_MNT_ID;
-    let rc = match &file {
+    let rc = match &pinned {
         Some(fd) => unsafe { libc::statx(fd.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH, mask, &mut stx) },
         None => {
             let c = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
@@ -104,6 +103,16 @@ fn key_at(path: &Path, ns_of: &str, mounts: &mut Mounts) -> Result<ExeKey, Strin
     if u32::from(stx.stx_mode) & libc::S_IFMT != libc::S_IFREG {
         return Err(format!("{}: not a regular file", path.display()));
     }
+    // The same file, now opened for reading (the generation needs an ioctl,
+    // which an O_PATH handle does not take).
+    let file: Option<OwnedFd> = pinned.as_ref().and_then(|fd| {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+            .ok()
+            .map(OwnedFd::from)
+    });
     if stx.stx_mask & libc::STATX_MNT_ID == 0 {
         return Err(format!("{}: the kernel did not report its mount", path.display()));
     }
@@ -127,13 +136,60 @@ fn generation(fd: &OwnedFd) -> u32 {
 
 /// The path of the program a process is running, and whether that file has
 /// since been deleted (or replaced by an update).
+///
+/// A deleted file's path is only the name it last had, which says nothing
+/// about who put it there: callers must not trust it on its own.
 pub fn process_exe(pid: u32) -> Option<(String, bool)> {
     let link = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    let s = link.to_string_lossy();
-    Some(match s.strip_suffix(" (deleted)") {
-        Some(p) => (p.to_string(), true),
-        None => (s.into_owned(), false),
-    })
+    let s = link.to_string_lossy().into_owned();
+    match s.strip_suffix(" (deleted)") {
+        // A file can really be named that way; then it is still there.
+        Some(p) if !same_inode(Path::new(&s), Path::new(&format!("/proc/{pid}/exe"))) => {
+            Some((p.to_string(), true))
+        }
+        _ => Some((s, false)),
+    }
+}
+
+fn same_inode(a: &Path, b: &Path) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// True if process `pid` sees the same mount table as PID 1, so that the
+/// paths of its files are paths on this machine that nobody unprivileged
+/// could have arranged. A process in a mount namespace of its own (which
+/// any user can make) can put any file at any path there.
+pub fn in_init_mount_ns(pid: u32) -> bool {
+    same_inode(Path::new(&format!("/proc/{pid}/ns/mnt")), Path::new("/proc/1/ns/mnt"))
+}
+
+/// Most of a small text file another process controls that is read:
+/// anything bigger is refused rather than read without end.
+const MAX_SMALL_FILE: u64 = 64 * 1024;
+
+/// Reads `path` if it is a regular file of at most `MAX_SMALL_FILE` bytes.
+/// Never blocks on a FIFO and never opens a device, whatever the path
+/// leads to.
+fn read_small_file(path: &str) -> Option<String> {
+    use std::io::Read;
+    // Look before opening: an O_PATH handle opens nothing, so a device's
+    // open routine never runs and a FIFO cannot block.
+    let pinned = fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path).ok()?;
+    let meta = pinned.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_SMALL_FILE {
+        return None;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+        .ok()?;
+    let mut text = String::new();
+    file.take(MAX_SMALL_FILE + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= MAX_SMALL_FILE).then_some(text)
 }
 
 /// For a process in a Flatpak sandbox, the host path of the file it sees
@@ -152,7 +208,9 @@ pub fn host_path(pid: u32, path: &str) -> Option<String> {
         (_, Some(rest)) => ("runtime-path=", "runtime-commit=", rest),
         _ => return None,
     };
-    let info = fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")).ok()?;
+    // Whoever made the sandbox chose this file: it may be a FIFO, a device
+    // or endless, so it is read only if it is a small regular file.
+    let info = read_small_file(&format!("/proc/{pid}/root/.flatpak-info"))?;
     let get = |key: &str| info.lines().find_map(|l| l.strip_prefix(key)).map(str::trim);
     let base = get(base_key)?;
     let base = match get(commit_key) {
@@ -285,5 +343,59 @@ mod tests {
         let mut mounts = Mounts::new();
         assert!(exe_key(Path::new("/usr"), &mut mounts).is_err());
         assert!(exe_key(Path::new("/nonexistent/file"), &mut mounts).is_err());
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("phoswire-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn small_files_are_read_and_fifos_and_big_files_are_not() {
+        let dir = scratch("small");
+        let ok = dir.join("ok");
+        fs::write(&ok, "app-path=/x\n").unwrap();
+        assert_eq!(read_small_file(ok.to_str().unwrap()).as_deref(), Some("app-path=/x\n"));
+
+        let big = dir.join("big");
+        fs::write(&big, vec![b'a'; MAX_SMALL_FILE as usize + 1]).unwrap();
+        assert_eq!(read_small_file(big.to_str().unwrap()), None);
+
+        // Nobody ever writes to it: opening it for reading the usual way
+        // would block for good.
+        let fifo = dir.join("fifo");
+        let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_small_file(fifo.to_str().unwrap()), None);
+        assert!(exe_key(&fifo, &mut Mounts::new()).is_err());
+
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&ok, &link).unwrap();
+        assert_eq!(read_small_file(link.to_str().unwrap()), None, "links are not followed");
+        assert_eq!(read_small_file("/dev/zero"), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_named_deleted_is_not_taken_for_a_deleted_one() {
+        let dir = scratch("named");
+        // Any program will do, as long as it does not mind its name.
+        let prog = dir.join("python3 (deleted)");
+        fs::copy("/usr/bin/python3", &prog).unwrap();
+        let mut child = std::process::Command::new("/usr/bin/sleep").arg("5").spawn().unwrap();
+        let mut named = std::process::Command::new(&prog).args(["-c", "import time; time.sleep(5)"]).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(process_exe(named.id()), Some((prog.to_string_lossy().into_owned(), false)));
+        assert_eq!(process_exe(child.id()).map(|(_, deleted)| deleted), Some(false));
+        fs::remove_file(&prog).unwrap();
+        let (path, deleted) = process_exe(named.id()).unwrap();
+        assert!(deleted && path == prog.to_string_lossy(), "{path}");
+        for c in [&mut child, &mut named] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

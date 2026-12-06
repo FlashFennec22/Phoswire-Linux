@@ -231,12 +231,108 @@ for _ in range(3): s.sendto(b'hello', ('$HERE', 8767)); time.sleep(0.5)" >/dev/n
     expect blocked "UDP nobody asked for" "$WORK/udp" -c "import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('$HERE', 8767)); s.settimeout(4); s.recvfrom(100)"
     wait $SENDER
     expect_reported "that block" "$WORK/udp"
+
+    # However many other sockets are open, Phoswire must not forget who
+    # owns a listening one: owners used to live in a map of 65536 that
+    # dropped the oldest, and a socket of unknown owner is let in.
+    cp "$(readlink -f /usr/bin/python3)" "$WORK/flood"
+    in_srv "$WORK/flood" -c "
+import resource, socket
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+n = min(70000, hard - 100)
+resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('$HERE', 8769)); s.listen()
+others = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(n)]
+open('$WORK/flood.n', 'w').write(str(n))
+s.settimeout(15); s.accept()" >/dev/null 2>&1 &
+    for _ in $(seq 150); do [ -s "$WORK/flood.n" ] && break; sleep 0.1; done
+    FLOODN=$(cat "$WORK/flood.n" 2>/dev/null || echo 0)
+    if [ "$FLOODN" -gt 65536 ]; then
+        expect_in blocked "TCP to a listener after $FLOODN other sockets were opened" 8769
+        expect_reported "that block" "$WORK/flood"
+    else
+        echo "  SKIP  socket flood: only $FLOODN sockets could be opened (ulimit -Hn)"
+    fi
     RUN=in_scope
     stop
 else
     echo "  FAIL  could not set up the test network"; FAILED=1
 fi
 start
+
+echo; echo "=== 5d. Getting around the whitelist"
+# A program that is not on the whitelist runs from /usr/bin/curl (which
+# is) inside a mount namespace of its own, deletes its file, and tries
+# twice: Phoswire must not take it for an old copy of curl left running
+# by an update.
+cat > "$WORK/spoof.sh" <<'EOF'
+set -e
+T=$(mktemp -d)
+cp -L /usr/bin/python3 "$T/py"
+mount -t tmpfs none /usr/bin
+exec "$T/py" -c '
+import os, shutil, sys
+shutil.copy(sys.argv[1], "/usr/bin/curl")
+os.execv("/usr/bin/curl", ["/usr/bin/curl", "-c", """
+import os, socket, time
+os.unlink("/usr/bin/curl")
+def attempt():
+    try:
+        socket.create_connection(("1.1.1.1", 443), 5).close()
+        return True
+    except OSError:
+        return False
+first = attempt()
+time.sleep(2)
+raise SystemExit(0 if first or attempt() else 1)
+"""])' "$T/py"
+EOF
+expect blocked "a deleted program posing as /usr/bin/curl" unshare -rm --fork sh "$WORK/spoof.sh"
+
+# A sandbox whose /.flatpak-info is a FIFO nobody writes to: looking up the
+# program behind a blocked connection must not hang the service.
+if command -v bwrap >/dev/null 2>&1; then
+    mkfifo "$WORK/fifo"
+    in_scope bwrap --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin \
+        --proc /proc --dev /dev --bind "$WORK/fifo" /.flatpak-info \
+        /usr/bin/bash -c ': 2>/dev/null 3<>/dev/tcp/1.1.1.1/443; sleep 6' &
+    FIFOJOB=$!
+    sleep 2
+    if timeout 5 "$BIN" status >/dev/null 2>&1 && "$BIN" blocked | grep -q '^/usr/bin/bash '; then
+        echo "  PASS  sandbox with a FIFO for .flatpak-info: blocked, and the service still answers"
+    else
+        echo "  FAIL  sandbox with a FIFO for .flatpak-info: the service did not answer, or did not report bash"
+        FAILED=1
+    fi
+    wait $FIFOJOB 2>/dev/null
+else
+    echo "  SKIP  FIFO sandbox: bwrap is not installed"
+fi
+
+# ICMP ping sockets, which any user may open where net.ipv4.ping_group_range
+# covers them. The README lists them as not covered; this shows how far
+# that goes on this kernel.
+# Information only: neither outcome fails the demo.
+cp "$(readlink -f /usr/bin/python3)" "$WORK/pinger"
+ICMP_PROBE='import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
+s.settimeout(3)
+packet = bytes([8, 0, 0, 0, 0, 1, 0, 1]) + b"phoswire"
+try:
+    if sys.argv[1] == "connect":
+        s.connect(("1.1.1.1", 0)); s.send(packet)
+    else:
+        s.sendto(packet, ("1.1.1.1", 0))
+except PermissionError:
+    print("blocked by Phoswire (EPERM)"); sys.exit()
+try:
+    s.recv(100); print("NOT blocked: the echo went out and the reply came back")
+except socket.timeout:
+    print("NOT blocked: the echo went out (no reply came back)")'
+echo "  ping_group_range: $(cat /proc/sys/net/ipv4/ping_group_range)"
+for how in connect sendto; do
+    echo "  INFO  ICMP echo from a program with no rule, $how: $(in_scope "$WORK/pinger" -c "$ICMP_PROBE" "$how" 2>&1 | tail -1)"
+done
 
 echo; echo "=== 6. Removing a rule"
 pw remove /usr/bin/curl

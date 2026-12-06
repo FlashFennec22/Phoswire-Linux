@@ -11,7 +11,8 @@
 //! unsolicited datagrams to unconnected UDP sockets unless the socket's
 //! program may accept them: the WFP `ALE_AUTH_RECV_ACCEPT` filters. Since
 //! packets arrive outside the receiving process, two `cgroup/sock_*`
-//! programs record which program opened each socket.
+//! programs record which program opened each socket, in storage that
+//! belongs to the socket itself.
 //!
 //! Whatever passes still goes to whatever firewall (nftables, ufw...) the
 //! system has, so traffic must be accepted by both. These hooks are not part
@@ -22,12 +23,14 @@
 
 use aya_ebpf::{
     EbpfContext,
-    bindings::{__sk_buff, bpf_sock},
+    bindings::{BPF_SK_STORAGE_GET_F_CREATE, __sk_buff, bpf_sock},
+    btf_maps::SkStorage,
     helpers::{
         bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_task, bpf_get_current_uid_gid,
         bpf_get_netns_cookie, bpf_get_socket_cookie, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_sk_fullsock,
+        generated::bpf_sk_storage_get,
     },
-    macros::{cgroup_skb, cgroup_sock, cgroup_sock_addr, map},
+    macros::{btf_map, cgroup_skb, cgroup_sock, cgroup_sock_addr, map},
     maps::{Array, HashMap, LruHashMap, RingBuf},
     programs::{SkBuffContext, SockAddrContext, SockContext},
 };
@@ -60,9 +63,17 @@ static CONFIG: Array<u64> = Array::with_max_entries(cfg::LEN, 0);
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 
-/// Socket cookie -> the program that opened it.
-#[map]
-static SOCK_OWNER: LruHashMap<u64, SockOwner> = LruHashMap::with_max_entries(65536, 0);
+/// The program that opened each socket, kept with the socket itself: it
+/// goes when the socket does, and no number of other sockets can push it
+/// out. (An LRU map keyed by cookie could be flooded until the owner of a
+/// listening socket was evicted, and an unknown owner is let in.)
+#[btf_map]
+static SOCK_OWNER: SkStorage<SockOwner> = SkStorage::new();
+
+#[inline(always)]
+fn sock_owner_map() -> *mut core::ffi::c_void {
+    core::ptr::from_ref(&SOCK_OWNER).cast_mut().cast()
+}
 
 /// Where unconnected UDP sockets sent datagrams, and when.
 #[map]
@@ -255,17 +266,24 @@ pub fn phoswire_sock_create(ctx: SockContext) -> i32 {
         return ALLOW;
     }
     if let Ok(Some(key)) = current_exe() {
-        let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
-        let owner = SockOwner { key, pid: (bpf_get_current_pid_tgid() >> 32) as u32, _pad: 0 };
-        let _ = SOCK_OWNER.insert(&cookie, &owner, 0);
+        let mut owner = SockOwner { key, pid: (bpf_get_current_pid_tgid() >> 32) as u32, _pad: 0 };
+        // In these hooks the context is the socket.
+        unsafe {
+            bpf_sk_storage_get(
+                sock_owner_map(),
+                ctx.as_ptr(),
+                (&mut owner as *mut SockOwner).cast(),
+                BPF_SK_STORAGE_GET_F_CREATE.into(),
+            )
+        };
     }
     ALLOW
 }
 
 #[cgroup_sock(sock_release)]
 pub fn phoswire_sock_release(ctx: SockContext) -> i32 {
+    // The owner goes with the socket by itself.
     let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
-    let _ = SOCK_OWNER.remove(&cookie);
     let _ = REPORTED.remove(&cookie);
     ALLOW
 }
@@ -315,7 +333,11 @@ fn inbound(ctx: &SkBuffContext) -> i32 {
     let cookie = unsafe { bpf_get_socket_cookie(skb as *mut core::ffi::c_void) };
     // Sockets of unknown origin (from a container, or older than the
     // service where it could not look them up) are left alone.
-    let Some(owner) = (unsafe { SOCK_OWNER.get(&cookie) }).copied() else { return ALLOW };
+    let owner = unsafe { bpf_sk_storage_get(sock_owner_map(), sk.cast(), core::ptr::null_mut(), 0) };
+    if owner.is_null() {
+        return ALLOW;
+    }
+    let owner = unsafe { *(owner as *const SockOwner) };
 
     let Some((family, addr, sport, dport)) = parse(ctx) else { return ALLOW };
     if (family == AF_INET && addr[0] == 127) || (family == AF_INET6 && is_loopback6(&addr)) {

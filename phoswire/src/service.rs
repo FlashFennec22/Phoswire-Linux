@@ -9,10 +9,9 @@ use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-
-use std::os::fd::AsRawFd;
 
 use phoswire_common::{AF_INET6, Event, ExeKey, SockOwner, allow, hook, verdict};
 
@@ -39,6 +38,14 @@ const TICK: Duration = Duration::from_secs(1);
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// How often learning looks for processes with connections already open.
 const SOCKET_POLL: Duration = Duration::from_secs(5);
+/// Identities remembered in `Core::history` before the ones no longer in
+/// use are forgotten.
+const MAX_HISTORY: usize = 4096;
+
+/// Advanced whenever the service gets something done (a tick, a batch of
+/// events). The watchdog thread tells systemd the service is alive only
+/// while it moves, so a service stuck on its lock is restarted.
+static PROGRESS: AtomicU64 = AtomicU64::new(0);
 
 /// Programs always allowed a narrow kind of traffic, as Windows' DNS Client
 /// and DHCP Client services are in the Windows version. Without them,
@@ -76,6 +83,12 @@ pub struct Core {
     maps: Maps,
     /// Every entry in the kernel whitelist and where it came from.
     keys: HashMap<ExeKey, Origin>,
+    /// Every identity a rule's file has been found to have on disk, and
+    /// the path it was found at. A program replaced while it runs is
+    /// recognised by this: its deleted file's old name alone proves
+    /// nothing, since anyone can make a file of any name in a mount
+    /// namespace of their own and delete it.
+    history: HashMap<ExeKey, String>,
     hooks: usize,
     cgroup: String,
     warnings: Vec<String>,
@@ -159,6 +172,7 @@ impl Core {
             cfg,
             maps,
             keys: HashMap::new(),
+            history: HashMap::new(),
             hooks: 0,
             cgroup: cgroup.display().to_string(),
             warnings: Vec::new(),
@@ -240,11 +254,15 @@ impl Core {
                     Err(e) => Err(format!("{}: {e}", rule.path)),
                 },
             };
-            let keys: Result<Vec<ExeKey>, String> = files
-                .and_then(|f| f.iter().map(|p| procs::exe_key(Path::new(p), &mut mounts)).collect());
+            let keys: Result<Vec<(ExeKey, String)>, String> = files.and_then(|f| {
+                f.into_iter().map(|p| procs::exe_key(Path::new(&p), &mut mounts).map(|k| (k, p))).collect()
+            });
             match keys {
                 Ok(keys) if !keys.is_empty() => {
-                    keys.into_iter().for_each(|key| grant(&mut want, key, &rule.path, rule_rights(rule)));
+                    for (key, file) in keys {
+                        grant(&mut want, key, &rule.path, rule_rights(rule));
+                        self.history.insert(key, file);
+                    }
                 }
                 result => {
                     // Missing (perhaps mid-update): keep what the rule had.
@@ -275,13 +293,19 @@ impl Core {
             .filter(|(k, o)| !want.contains_key(k) && still_ruled(&o.path))
             .map(|(k, o)| (*k, o.clone()))
             .collect();
+        let mut running: Option<HashSet<ExeKey>> = None;
         if !stale.is_empty() {
-            let running = procs::running_keys(&mut mounts);
+            let running = running.get_or_insert_with(|| procs::running_keys(&mut mounts));
             for (key, origin) in stale {
                 if running.contains(&key) {
                     grant(&mut want, key, &origin.path, origin.rights);
                 }
             }
+        }
+        if self.history.len() > MAX_HISTORY {
+            // Only identities still in use can turn up again.
+            let running = running.get_or_insert_with(|| procs::running_keys(&mut mounts));
+            self.history.retain(|k, _| want.contains_key(k) || running.contains(k));
         }
 
         let kernel: HashMap<ExeKey, u8> = want.iter().map(|(k, o)| (*k, o.rights)).collect();
@@ -529,6 +553,9 @@ impl Core {
                     let why = match (identified, unnamed) {
                         (false, _) => "could not be identified",
                         (true, Some(Unnamed::Foreign)) => "runs from a file Phoswire cannot see (in a container?)",
+                        (true, Some(Unnamed::Unverified)) => {
+                            "runs from a deleted file that cannot be traced to where it was installed"
+                        }
                         (true, _) => "exited before it could be identified",
                     };
                     let note = format!("{} (pid {}) -> {}: {why}", comm(&ev), ev.pid, destination(&ev));
@@ -567,7 +594,7 @@ impl Core {
     /// The path of the program behind an event: from the process if it is
     /// still running, else from where the same file was last seen running.
     fn program_of(&mut self, pid: u32, key: ExeKey) -> Result<(String, bool), Unnamed> {
-        match running_program(pid, key) {
+        match running_program(pid, key, &self.history) {
             Ok(found) => {
                 if self.seen.len() >= 4096 {
                     self.seen.clear();
@@ -616,7 +643,7 @@ impl Core {
             let Some(key) = procs::pid_exe_key(pid, &mut mounts) else { continue };
             for fd in fds {
                 let owner = SockOwner { key, pid, _pad: 0 };
-                match procs::borrow_fd(pid, fd).map(|copy| self.maps.record_owner(copy.as_raw_fd(), owner)) {
+                match procs::borrow_fd(pid, fd).map(|copy| self.maps.record_owner(&copy, owner)) {
                     Some(Ok(())) => recorded += 1,
                     _ => failed += 1,
                 }
@@ -841,17 +868,35 @@ fn builtin() -> Vec<String> {
 /// resolved: a Flatpak app's `/app/bin/x` becomes the app's folder on the
 /// host. A process whose file is nowhere to be seen from here (in a
 /// container, say) is `Foreign`.
-fn running_program(pid: u32, key: ExeKey) -> Result<(String, bool), Unnamed> {
+///
+/// Every path returned is one the file is known to have had on this
+/// machine. A file still in place is looked up at its path. A deleted one
+/// (an old copy, replaced by an update while it runs) can no longer be:
+/// it is believed only if `history` saw that very file at a rule's path,
+/// or if the process shares PID 1's mount table, where nobody
+/// unprivileged can put a file at a path they could not write anyway.
+/// Otherwise it is `Unverified`: in a mount namespace of their own, anyone
+/// can run a file from `/usr/bin/curl` and delete it.
+fn running_program(pid: u32, key: ExeKey, history: &HashMap<ExeKey, String>) -> Result<(String, bool), Unnamed> {
     let (path, deleted) = procs::process_exe(pid).ok_or(Unnamed::Gone)?;
     let mut mounts = Mounts::new();
     // The pid may have exec'd something else, or been reused, since.
     if !procs::same_file(&procs::pid_exe_key(pid, &mut mounts).ok_or(Unnamed::Gone)?, &key) {
         return Err(Unnamed::Gone);
     }
+    if deleted {
+        // As in the kernel's lookups, an unknown generation matches any.
+        if let Some((_, found)) = history.iter().find(|(k, _)| procs::same_file(k, &key)) {
+            return Ok((found.clone(), true));
+        }
+        if procs::in_init_mount_ns(pid) {
+            return Ok((path, true));
+        }
+        return Err(Unnamed::Unverified);
+    }
     let path = procs::host_path(pid, &path).unwrap_or(path);
-    // An old copy replaced by an update is no longer at its path to check.
-    if deleted || procs::exe_key(Path::new(&path), &mut mounts).is_ok_and(|k| procs::same_file(&k, &key)) {
-        Ok((path, deleted))
+    if procs::exe_key(Path::new(&path), &mut mounts).is_ok_and(|k| procs::same_file(&k, &key)) {
+        Ok((path, false))
     } else {
         Err(Unnamed::Foreign)
     }
@@ -860,7 +905,10 @@ fn running_program(pid: u32, key: ExeKey) -> Result<(String, bool), Unnamed> {
 /// What the service would record for process `pid`, for `phoswire whois`.
 pub fn whois(pid: u32) -> Result<String, String> {
     let key = procs::pid_exe_key(pid, &mut Mounts::new()).ok_or_else(|| format!("no process {pid} (or no access)"))?;
-    match running_program(pid, key) {
+    // Without the service's memory of what rules resolved to: a deleted
+    // file outside PID 1's mount table shows as unverified here even where
+    // the service would recognise it.
+    match running_program(pid, key, &HashMap::new()) {
         Ok((path, deleted)) => Ok(format!(
             "{path}{}\nrule: {}",
             if deleted { " (replaced since it started)" } else { "" },
@@ -868,6 +916,9 @@ pub fn whois(pid: u32) -> Result<String, String> {
         )),
         Err(Unnamed::Gone) => Err("the process exited".into()),
         Err(Unnamed::Foreign) => Err("its file cannot be found from here (in a container?)".into()),
+        Err(Unnamed::Unverified) => {
+            Err("it runs from a deleted file in a mount namespace of its own, so its path cannot be trusted".into())
+        }
     }
 }
 
@@ -878,6 +929,8 @@ enum Unnamed {
     Gone,
     /// Its file cannot be found from here.
     Foreign,
+    /// Its file was deleted, and nothing shows where it really came from.
+    Unverified,
 }
 
 fn comm(ev: &Event) -> String {
@@ -950,6 +1003,7 @@ pub fn run(cgroup: &Path, ready: impl FnOnce()) -> Result<(), String> {
             if !batch.is_empty() {
                 let mut core = c.lock().unwrap();
                 batch.into_iter().for_each(|ev| core.on_event(ev));
+                PROGRESS.fetch_add(1, Ordering::Relaxed);
             }
         }
     });
@@ -963,8 +1017,27 @@ pub fn run(cgroup: &Path, ready: impl FnOnce()) -> Result<(), String> {
         loop {
             std::thread::sleep(TICK);
             c.lock().unwrap().tick();
+            PROGRESS.fetch_add(1, Ordering::Relaxed);
         }
     });
+    // Under systemd's watchdog (`WatchdogSec=`), tell it the service is
+    // alive only while it gets work done. Progress, not the tick alone,
+    // because a flood of events may keep the tick waiting for the lock
+    // while the service is perfectly busy; a service stuck (or a thread
+    // panicked with the lock held) makes none, and is restarted.
+    if let Some(interval) = crate::systemd::watchdog_interval() {
+        std::thread::spawn(move || {
+            let mut last = None;
+            loop {
+                let now = PROGRESS.load(Ordering::Relaxed);
+                if last != Some(now) {
+                    crate::systemd::notify("WATCHDOG=1");
+                    last = Some(now);
+                }
+                std::thread::sleep(interval / 4);
+            }
+        });
+    }
 
     ready();
     let mut sig = 0;
@@ -977,4 +1050,42 @@ pub fn run(cgroup: &Path, ready: impl FnOnce()) -> Result<(), String> {
     let _ = std::fs::remove_file(ipc::view_path());
     log("stopped; nothing is filtered by Phoswire now");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::CommandExt;
+
+    use super::*;
+
+    #[test]
+    fn a_deleted_program_is_believed_only_where_it_was_seen() {
+        let dir = std::env::temp_dir().join(format!("phoswire-replaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prog = dir.join("sleep");
+        std::fs::copy("/usr/bin/sleep", &prog).unwrap();
+        let mut child = std::process::Command::new(&prog).arg0("sleep").arg("5").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let pid = child.id();
+        let key = procs::pid_exe_key(pid, &mut Mounts::new()).unwrap();
+        let path = prog.to_string_lossy().into_owned();
+
+        assert!(matches!(running_program(pid, key, &HashMap::new()), Ok((ref p, false)) if *p == path));
+        std::fs::remove_file(&prog).unwrap();
+        // Its old name alone proves nothing (outside PID 1's mount table,
+        // which only root can see from here)...
+        if !procs::in_init_mount_ns(pid) {
+            assert!(matches!(running_program(pid, key, &HashMap::new()), Err(Unnamed::Unverified)));
+        }
+        // ...but a file a rule was resolved to is known wherever it runs.
+        let history = HashMap::from([(key, "/where/the/rule/found/it".to_string())]);
+        assert!(matches!(
+            running_program(pid, key, &history),
+            Ok((ref p, true)) if p == "/where/the/rule/found/it"
+        ));
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
