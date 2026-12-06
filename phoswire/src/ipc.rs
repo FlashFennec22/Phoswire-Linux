@@ -102,8 +102,12 @@ pub struct Counters {
     pub blocked: u64,
     /// Connections let through only because learning mode is on.
     pub learning_allowed: u64,
-    /// Rules added by learning.
+    /// Rules added by learning from connections as they were made.
     pub learned: u64,
+    /// Rules added by learning from connections already open (made before
+    /// learning started).
+    #[serde(default)]
+    pub learned_from_sockets: u64,
     /// Events from processes whose program could not be identified.
     pub unidentified: u64,
 }

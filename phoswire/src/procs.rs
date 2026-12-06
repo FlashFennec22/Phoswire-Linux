@@ -126,6 +126,53 @@ pub fn process_exe(pid: u32) -> Option<(String, bool)> {
     })
 }
 
+/// For a process in a Flatpak sandbox, the host path of the file it sees
+/// at `path`. Inside the sandbox `/app` is the app's files and `/usr` its
+/// runtime's; `.flatpak-info` (which Flatpak places at the sandbox's root)
+/// says where both are on the host. Their folders are named after the
+/// installed version (an OSTree commit), which is swapped for the `active`
+/// link Flatpak keeps pointing at the current one, so that a rule follows
+/// the app across updates.
+///
+/// Anything can claim to be a Flatpak in a namespace of its own, so callers
+/// must check that the file at the result is the one actually running.
+pub fn host_path(pid: u32, path: &str) -> Option<String> {
+    let (base_key, commit_key, rest) = match (path.strip_prefix("/app/"), path.strip_prefix("/usr/")) {
+        (Some(rest), _) => ("app-path=", "app-commit=", rest),
+        (_, Some(rest)) => ("runtime-path=", "runtime-commit=", rest),
+        _ => return None,
+    };
+    let info = fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")).ok()?;
+    let get = |key: &str| info.lines().find_map(|l| l.strip_prefix(key)).map(str::trim);
+    let base = get(base_key)?;
+    let base = match get(commit_key) {
+        Some(commit) if !commit.is_empty() => follow_active(base, commit),
+        _ => base.to_string(),
+    };
+    Some(format!("{base}/{rest}"))
+}
+
+/// `.../stable/<commit>/files` as `.../stable/active/files` when the
+/// `active` link is there.
+fn follow_active(base: &str, commit: &str) -> String {
+    let needle = format!("/{commit}/");
+    let Some(at) = base.find(&needle) else { return base.to_string() };
+    let active = format!("{}/active", &base[..at]);
+    match fs::symlink_metadata(&active) {
+        Ok(m) if m.file_type().is_symlink() => format!("{active}/{}", &base[at + needle.len()..]),
+        _ => base.to_string(),
+    }
+}
+
+/// True if process `pid` is in cgroup `scope` (a path below the cgroup
+/// root, such as `/user.slice/...`) or one below it.
+pub fn in_cgroup(pid: u32, scope: &str) -> bool {
+    let Ok(text) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else { return false };
+    text.lines().filter_map(|l| l.strip_prefix("0::")).any(|cg| {
+        cg == scope || (cg.starts_with(scope) && cg.as_bytes().get(scope.len()) == Some(&b'/'))
+    })
+}
+
 pub fn pids() -> Vec<u32> {
     let Ok(dir) = fs::read_dir("/proc") else { return Vec::new() };
     dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
@@ -167,6 +214,37 @@ mod tests {
         let from_pid = pid_exe_key(std::process::id(), &mut mounts).unwrap();
         assert_eq!(from_path, from_pid);
         assert!(running_keys(&mut mounts).contains(&from_path));
+    }
+
+    #[test]
+    fn flatpak_versions_become_the_active_link() {
+        let root = std::env::temp_dir().join(format!("phoswire-flatpak-{}", std::process::id()));
+        let commit = "fb5b53c756006d991e343322553e9f58b8bc1dbdd2cd67ff69acef4aa4e7d651";
+        let stable = root.join("app/org.example.App/x86_64/stable");
+        fs::create_dir_all(stable.join(commit).join("files")).unwrap();
+        let base = format!("{}/{commit}/files", stable.display());
+        assert_eq!(follow_active(&base, commit), base, "no link yet: left alone");
+        std::os::unix::fs::symlink(commit, stable.join("active")).unwrap();
+        assert_eq!(follow_active(&base, commit), format!("{}/active/files", stable.display()));
+        assert_eq!(follow_active(&base, "0000"), base);
+        fs::remove_dir_all(&root).unwrap();
+        // Not in a sandbox, or not a sandboxed path: no translation.
+        assert_eq!(host_path(std::process::id(), "/app/bin/x"), None);
+        assert_eq!(host_path(std::process::id(), "/home/a/x"), None);
+    }
+
+    #[test]
+    fn processes_are_found_in_their_cgroup() {
+        let mine = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let cg = mine.lines().find_map(|l| l.strip_prefix("0::")).unwrap().to_string();
+        let me = std::process::id();
+        assert!(in_cgroup(me, &cg));
+        let parent = &cg[..cg.rfind('/').unwrap()];
+        if !parent.is_empty() {
+            assert!(in_cgroup(me, parent));
+        }
+        assert!(!in_cgroup(me, &format!("{cg}-other")));
+        assert!(!in_cgroup(me, &format!("{cg}/child")));
     }
 
     #[test]

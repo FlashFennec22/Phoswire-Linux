@@ -72,6 +72,9 @@ enum Command {
     /// Print the kernel struct offsets the eBPF programs will use
     #[command(hide = true)]
     Offsets,
+    /// Show the program path the service would record for a process
+    #[command(hide = true)]
+    Whois { pid: u32 },
     /// Service entry point, used by systemd
     #[command(hide = true)]
     Daemon,
@@ -104,6 +107,7 @@ fn run(command: Command) -> Result<(), String> {
             }
             return Ok(());
         }
+        Command::Whois { pid } => return service::whois(pid).map(|m| println!("{m}")),
         Command::Status => Request::Status,
         Command::Mode { mode, hours } => Request::SetMode { mode, hours },
         Command::Allow { path, exact } => {
@@ -178,8 +182,13 @@ fn print_reply(reply: Reply) -> Result<(), String> {
             }
             let c = &s.counters;
             println!(
-                "  since start: {} blocked, {} let through by learning, {} learned, {} unidentified",
-                c.blocked, c.learning_allowed, c.learned, c.unidentified
+                "  since start: {} blocked, {} let through by learning, {} learned ({} from connections already \
+                 open), {} unidentified",
+                c.blocked,
+                c.learning_allowed,
+                c.learned + c.learned_from_sockets,
+                c.learned_from_sockets,
+                c.unidentified
             );
             for w in &s.warnings {
                 println!("  warning: {w}");

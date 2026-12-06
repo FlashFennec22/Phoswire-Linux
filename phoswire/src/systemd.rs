@@ -35,9 +35,10 @@ StateDirectory=phoswire
 StateDirectoryMode=0700
 RuntimeDirectory=phoswire
 RuntimeDirectoryMode=0755
+# No PrivateTmp or ProtectHome: the service must see every program where
+# it really is, /tmp and home folders included, to identify it.
 NoNewPrivileges=yes
 ProtectSystem=full
-PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target

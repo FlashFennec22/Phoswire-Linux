@@ -96,6 +96,21 @@ pw mode normal
 expect ok "python tcp (learned)" "${PYTCP[@]}"
 pw list
 
+echo; echo "=== 4b. Learning a program whose connection was already open"
+cp "$(readlink -f /usr/bin/python3)" "$WORK/held"
+pw mode disabled
+expect ok "unknown program while disabled" "$WORK/held" -c "import socket; socket.create_connection(('1.1.1.1', 443), 5)"
+# Connects while nothing is filtered and keeps the connection open, so the
+# kernel hooks never see it while learning: only the socket scan can.
+in_scope "$WORK/held" -c "import socket, time; s = socket.create_connection(('1.1.1.1', 443), 5); time.sleep(9)" &
+HELD=$!
+sleep 1
+pw mode learning
+sleep 7      # the scan runs every 5 seconds
+pw mode normal
+wait $HELD
+expect ok "program learned from its open connection" "$WORK/held" -c "import socket; socket.create_connection(('1.1.1.1', 443), 5)"
+
 echo; echo "=== 5. Updating a whitelisted program"
 cp "$(readlink -f /usr/bin/python3)" "$WORK/py"
 pw allow "$WORK/py"

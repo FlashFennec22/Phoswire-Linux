@@ -81,8 +81,24 @@ pub fn collect(rules: &[Rule]) -> Vec<AppConnections> {
     out
 }
 
+/// Sockets (by inode) talking to another machine: TCP connections other
+/// than listening ones, and UDP sockets connected to a peer.
+pub fn internet_socket_inodes() -> HashSet<u64> {
+    let mut out = HashSet::new();
+    for (file, v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true), ("/proc/net/udp", false), ("/proc/net/udp6", true)] {
+        let Ok(text) = fs::read_to_string(file) else { continue };
+        out.extend(
+            parse_table(&text, v6)
+                .into_iter()
+                .filter(|(_, s)| s.state != STATE_LISTEN && !is_local(s.remote))
+                .map(|(inode, _)| inode),
+        );
+    }
+    out
+}
+
 /// Socket inode numbers held open by a process.
-fn socket_inodes(pid: u32) -> Vec<u64> {
+pub fn socket_inodes(pid: u32) -> Vec<u64> {
     let Ok(dir) = fs::read_dir(format!("/proc/{pid}/fd")) else { return Vec::new() };
     dir.flatten()
         .filter_map(|e| {

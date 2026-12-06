@@ -43,12 +43,27 @@ The commands and their output follow the Windows version. Differences:
   keeps a rule to the one version given.
 - **No service-scoped rules.** They exist for svchost.exe, which Linux
   doesn't have.
+- **Flatpak apps are whitelisted by their host path.** Inside its sandbox
+  an app runs `/app/bin/...`. The service translates that with the
+  sandbox's `.flatpak-info` into the app's folder on the host, through the
+  `active` link Flatpak keeps pointing at the installed version. The rule
+  (`~/.local/share/flatpak/app/<id>/x86_64/stable/active/files/bin/...`)
+  therefore follows updates. A translated path is only accepted if the
+  file there is the one actually running.
 - **The service starts before the network does** (`network-pre.target`),
   so nothing gets out unfiltered while the machine boots.
 
 Files: the whitelist is in `/var/lib/phoswire/config.json` (root only, same
 format as on Windows). The sockets are in `/run/phoswire`, and the log is
 in the journal (`journalctl -u phoswire`).
+
+## Learning
+
+As on Windows, learning has two sources. Each new connection by a
+program not yet on the whitelist is one. The other is a scan, every 5 s,
+for processes holding connections to other machines. It catches programs
+whose connections were opened before learning started; the kernel hooks
+never see those.
 
 ## How a program is identified
 

@@ -34,6 +34,9 @@ const RULE_REFRESH: Duration = Duration::from_secs(60);
 /// was blocked anyway.
 const REFRESH_MIN: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_secs(1);
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+/// How often learning looks for processes with connections already open.
+const SOCKET_POLL: Duration = Duration::from_secs(5);
 
 /// Programs always allowed a narrow kind of traffic, as Windows' DNS Client
 /// and DHCP Client services are in the Windows version. Without them,
@@ -95,6 +98,10 @@ pub struct Core {
     /// of the last resolve. A change (an update adding or replacing a file)
     /// makes the next tick resolve again.
     watched: HashMap<PathBuf, Option<SystemTime>>,
+    /// Processes the socket poller has already dealt with.
+    polled: HashSet<u32>,
+    polled_reset: Instant,
+    polled_at: Instant,
     refresh_due: bool,
     refresh_failed: bool,
 }
@@ -163,6 +170,9 @@ impl Core {
             expire_retry: None,
             refreshed: Instant::now(),
             watched: HashMap::new(),
+            polled: HashSet::new(),
+            polled_reset: Instant::now(),
+            polled_at: Instant::now() - SOCKET_POLL,
             refresh_due: false,
             refresh_failed: false,
         };
@@ -331,6 +341,7 @@ impl Core {
                 self.expire_retry = None;
                 if mode == Mode::Learning {
                     self.unresolved.clear();
+                    self.polled.clear();
                 }
                 log(&format!("mode set to {mode}"));
                 done(match hours {
@@ -465,7 +476,9 @@ impl Core {
         if !identified {
             self.counters.unidentified += 1;
         }
-        let path = if identified { self.program_of(&ev) } else { None };
+        let named = if identified { self.program_of(ev.pid, ev.key) } else { Err(Unnamed::Gone) };
+        let unnamed = named.as_ref().err().copied();
+        let path = named.ok();
 
         if ev.verdict == verdict::LEARNED {
             self.counters.learning_allowed += 1;
@@ -478,11 +491,19 @@ impl Core {
                     // after an update: allow it as the rule's.
                     self.allow_key(ev.key, &path, "a replaced copy that is still running");
                 }
-                Some((path, _)) => self.learn(path, ev.key),
+                Some((path, _)) => {
+                    if self.learn(path, ev.key) {
+                        self.counters.learned += 1;
+                    }
+                }
                 // Tried again on the file's next connection, which may come
                 // from a process that lives long enough to be looked at.
                 None => {
-                    let why = if identified { "exited before it could be identified" } else { "could not be identified" };
+                    let why = match (identified, unnamed) {
+                        (false, _) => "could not be identified",
+                        (true, Some(Unnamed::Foreign)) => "runs from a file Phoswire cannot see (in a container?)",
+                        (true, _) => "exited before it could be identified",
+                    };
                     let note = format!("{} (pid {}) -> {}: {why}", comm(&ev), ev.pid, destination(&ev));
                     self.note_unresolved(ev.key, note);
                 }
@@ -511,22 +532,23 @@ impl Core {
             }
             Some((p, _)) => p.clone(),
             None => format!("{} (pid {}, program not identified)", comm(&ev), ev.pid),
+
         };
         self.record_block(subject, &ev);
     }
 
     /// The path of the program behind an event: from the process if it is
     /// still running, else from where the same file was last seen running.
-    fn program_of(&mut self, ev: &Event) -> Option<(String, bool)> {
-        match running_program(ev) {
-            Some(found) => {
+    fn program_of(&mut self, pid: u32, key: ExeKey) -> Result<(String, bool), Unnamed> {
+        match running_program(pid, key) {
+            Ok(found) => {
                 if self.seen.len() >= 4096 {
                     self.seen.clear();
                 }
-                self.seen.insert(ev.key, found.clone());
-                Some(found)
+                self.seen.insert(key, found.clone());
+                Ok(found)
             }
-            None => self.seen.get(&ev.key).cloned(),
+            Err(why) => self.seen.get(&key).cloned().ok_or(why),
         }
     }
 
@@ -543,21 +565,26 @@ impl Core {
         }
     }
 
-    fn learn(&mut self, path: String, key: ExeKey) {
+    /// Whitelists `path` (as a version pattern where it has a version) and
+    /// the running file `key`; true if a rule was added.
+    fn learn(&mut self, path: String, key: ExeKey) -> bool {
         let mut new = self.cfg.clone();
         let target = versioned(&path).unwrap_or_else(|| path.clone());
         if !new.add(target.clone(), Source::Learned) {
-            return;
+            return false;
         }
         match self.commit(new) {
             Ok(()) => {
                 // The running process may be an old copy the path no longer holds.
                 self.allow_key(key, &path, "the running copy");
                 self.unresolved.retain(|(k, _)| *k != key);
-                self.counters.learned += 1;
                 log(&format!("learned {target}"));
+                true
             }
-            Err(e) => log(&format!("learning {target} failed: {e}")),
+            Err(e) => {
+                log(&format!("learning {target} failed: {e}"));
+                false
+            }
         }
     }
 
@@ -616,11 +643,62 @@ impl Core {
         self.expire_retry = still_learning.then(|| now + EXPIRE_RETRY);
     }
 
+    /// Learning's second source, as on Windows: whitelists every process
+    /// that holds a connection to another machine. Connections opened
+    /// before learning started (or before the service did) are never seen
+    /// by the kernel hooks, which only see new ones.
+    fn poll_sockets(&mut self) {
+        if self.cfg.mode != Mode::Learning || self.learning_overdue() {
+            return;
+        }
+        if self.polled_at.elapsed() < SOCKET_POLL {
+            return;
+        }
+        self.polled_at = Instant::now();
+        // Forget handled processes now and then so a reused pid is not skipped forever.
+        if self.polled_reset.elapsed() > Duration::from_secs(60) {
+            self.polled.clear();
+            self.polled_reset = Instant::now();
+        }
+        let internet = conns::internet_socket_inodes();
+        let mut mounts = Mounts::new();
+        let scope = self.cgroup.strip_prefix(CGROUP_ROOT).unwrap_or(&self.cgroup).trim_end_matches('/').to_string();
+        for pid in procs::pids() {
+            if !self.polled.insert(pid) {
+                continue;
+            }
+            // Only processes the hooks apply to: those in the cgroup the
+            // service is attached to, or below it.
+            if !scope.is_empty() && !procs::in_cgroup(pid, &scope) {
+                continue;
+            }
+            if !conns::socket_inodes(pid).iter().any(|i| internet.contains(i)) {
+                continue;
+            }
+            let Some(key) = procs::pid_exe_key(pid, &mut mounts) else { continue };
+            if self.keys.contains_key(&key) {
+                continue;
+            }
+            match self.program_of(pid, key) {
+                Ok((path, _)) if self.cfg.covers(&path) => {
+                    self.allow_key(key, &path, "a copy that was already connected");
+                }
+                Ok((path, _)) => {
+                    if self.learn(path, key) {
+                        self.counters.learned_from_sockets += 1;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
     /// Housekeeping, called every second.
     pub fn tick(&mut self) {
         if self.learning_overdue() {
             self.expire_learning();
         }
+        self.poll_sockets();
         let since = self.refreshed.elapsed();
         let changed_on_disk = self
             .watched
@@ -668,10 +746,48 @@ fn builtin() -> Vec<String> {
 
 /// The path of the program that made a connection if the process is still
 /// running it, and whether that file has since been replaced.
-fn running_program(ev: &Event) -> Option<(String, bool)> {
-    let (path, deleted) = procs::process_exe(ev.pid)?;
+///
+/// The path is the one on this machine, so that a rule made from it can be
+/// resolved: a Flatpak app's `/app/bin/x` becomes the app's folder on the
+/// host. A process whose file is nowhere to be seen from here (in a
+/// container, say) is `Foreign`.
+fn running_program(pid: u32, key: ExeKey) -> Result<(String, bool), Unnamed> {
+    let (path, deleted) = procs::process_exe(pid).ok_or(Unnamed::Gone)?;
+    let mut mounts = Mounts::new();
     // The pid may have exec'd something else, or been reused, since.
-    (procs::pid_exe_key(ev.pid, &mut Mounts::new())? == ev.key).then_some((path, deleted))
+    if procs::pid_exe_key(pid, &mut mounts).ok_or(Unnamed::Gone)? != key {
+        return Err(Unnamed::Gone);
+    }
+    let path = procs::host_path(pid, &path).unwrap_or(path);
+    // An old copy replaced by an update is no longer at its path to check.
+    if deleted || procs::exe_key(Path::new(&path), &mut mounts).is_ok_and(|k| k == key) {
+        Ok((path, deleted))
+    } else {
+        Err(Unnamed::Foreign)
+    }
+}
+
+/// What the service would record for process `pid`, for `phoswire whois`.
+pub fn whois(pid: u32) -> Result<String, String> {
+    let key = procs::pid_exe_key(pid, &mut Mounts::new()).ok_or_else(|| format!("no process {pid} (or no access)"))?;
+    match running_program(pid, key) {
+        Ok((path, deleted)) => Ok(format!(
+            "{path}{}\nrule: {}",
+            if deleted { " (replaced since it started)" } else { "" },
+            versioned(&path).unwrap_or(path.clone())
+        )),
+        Err(Unnamed::Gone) => Err("the process exited".into()),
+        Err(Unnamed::Foreign) => Err("its file cannot be found from here (in a container?)".into()),
+    }
+}
+
+/// Why the program behind a connection has no path.
+#[derive(Clone, Copy)]
+enum Unnamed {
+    /// The process exited (or exec'd something else) first.
+    Gone,
+    /// Its file cannot be found from here.
+    Foreign,
 }
 
 fn comm(ev: &Event) -> String {
