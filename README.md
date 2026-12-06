@@ -17,6 +17,39 @@ attached to a cgroup (the root one, so the whole machine):
 Traffic that passes still goes through whatever firewall the system has,
 so both must allow it, as with Phoswire and Windows Firewall.
 
+## Installing
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/FlashFennec22/Phoswire-Linux/main/install.sh | sh
+```
+
+Run it as your normal user; it asks for your password through sudo. It
+downloads the latest release, checks its SHA-256, installs the service, the
+command line and the tray icon, and starts the tray in your session.
+
+**A new install starts in learning mode for 24 hours.** Every program that
+connects in that time is added to the whitelist, so use the programs you
+normally use. Then Phoswire switches to normal mode by itself and blocks
+everything it didn't see. Running the script again upgrades Phoswire and
+keeps the whitelist and mode as they are.
+
+Options go after `sh -s --`, for example
+`curl -fsSL .../install.sh | sh -s -- --hours 48`:
+
+| Option | |
+|---|---|
+| `--hours N` | learn for N hours instead of 24 |
+| `--version TAG` | install that release (`v0.1.0`) instead of the latest |
+| `--no-tray` | only the service and the command line |
+| `--dry-run` | check the machine and download, but change nothing |
+
+Needs: Linux 5.10 or newer with BTF (`/sys/kernel/btf/vmlinux`), cgroup v2,
+systemd, glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 or later),
+on x86-64 or ARM64. The tray needs GTK 4.12 and libadwaita 1.5; the script
+installs them with apt, dnf, zypper or pacman if they are missing, and
+installs without the tray if it can't. On anything else, build from source
+(below).
+
 ## Using it
 
 ```sh
@@ -208,6 +241,11 @@ cargo build --release        # without GTK: cargo build --release -p phoswire
 cargo test --release
 sudo ./target/release/phoswire install --learning --hours 8   # installs the tray too
 ```
+
+Releases are built by `.github/workflows/release.yml`: pushing a tag such
+as `v0.1.0` (matching the version in `phoswire/Cargo.toml`) builds both
+architectures on Ubuntu 24.04 and publishes the archives `install.sh`
+downloads.
 
 `AYA_BUILD_SKIP=1 cargo build` skips the eBPF part. That's useful for
 working on userspace code, but the resulting binary can't filter.

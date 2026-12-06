@@ -1,0 +1,100 @@
+# Builds the binaries install.sh downloads. Pushing a tag such as v0.1.0
+# publishes them as that tag's GitHub release; running the workflow by hand
+# only builds them (they are kept as the run's artifacts).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BPF_LINKER_VERSION: v0.13.0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    # Ubuntu 24.04: glibc 2.39, GTK 4.14 and libadwaita 1.5, the oldest the
+    # tray builds against. install.sh checks for the same.
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust (stable, and nightly with rust-src for the eBPF part)
+        run: |
+          command -v rustup >/dev/null || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          }
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install stable --profile minimal
+          rustup toolchain install nightly --profile minimal --component rust-src
+
+      - name: bpf-linker
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/aya-rs/bpf-linker/releases/download/$BPF_LINKER_VERSION/bpf-linker-${{ matrix.arch }}-unknown-linux-musl.tar.zst" \
+            | tar --zstd -x -C "$HOME/.local/bin" bpf-linker
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: GTK 4 and libadwaita
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          dir=phoswire-${{ matrix.arch }}
+          mkdir "$dir"
+          cp target/release/phoswire target/release/phoswire-tray LICENSE README.md "$dir"/
+          strip "$dir/phoswire" "$dir/phoswire-tray"
+          "$dir/phoswire" --version
+          tar -czf "$dir-linux.tar.gz" "$dir"
+          sha256sum "$dir-linux.tar.gz" > "$dir-linux.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phoswire-${{ matrix.arch }}
+          path: phoswire-${{ matrix.arch }}-linux.tar.gz*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The version in Cargo.toml must match the tag.
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' phoswire/Cargo.toml | head -n1)
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, but phoswire/Cargo.toml says $version"; exit 1; }
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Phoswire for Linux $GITHUB_REF_NAME" \
+            --generate-notes --verify-tag
