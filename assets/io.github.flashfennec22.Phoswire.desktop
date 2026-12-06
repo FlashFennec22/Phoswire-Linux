@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Phoswire
+GenericName=Application Firewall
+Comment=See what whitelisted programs are connected to, and manage the whitelist
+Exec=/usr/local/bin/phoswire-tray
+Icon=io.github.flashfennec22.Phoswire
+Categories=System;Security;
+Keywords=firewall;network;whitelist;connections;
+StartupNotify=true

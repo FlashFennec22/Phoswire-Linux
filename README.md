@@ -1,8 +1,8 @@
 # Phoswire for Linux
 
 A port of [Phoswire](https://github.com/FlashFennec22/Phoswire), the Windows
-application firewall with a learning mode, to Linux. Work in progress: the
-service and command line work; there is no tray or window yet.
+application firewall with a learning mode, to Linux: a service, a command
+line, and a tray icon with windows (GTK 4).
 
 It uses **no nftables, iptables or netfilter**. Instead, eBPF programs are
 attached to a cgroup (the root one, so the whole machine):
@@ -63,6 +63,28 @@ The commands and their output follow the Windows version. Differences:
 Files: the whitelist is in `/var/lib/phoswire/config.json` (root only, same
 format as on Windows). The sockets are in `/run/phoswire`, and the log is
 in the journal (`journalctl -u phoswire`).
+
+## The tray icon
+
+`phoswire-tray` puts the Windows version's pink neon ring in the system
+tray (StatusNotifierItem, which COSMIC and KDE support; GNOME needs the
+AppIndicator extension). `install` starts it at every sign-in.
+
+- **Left click:** the connections window. Every whitelisted program is a row
+  that folds open to show its connections: host name (reverse DNS),
+  address, state, direction and PID. It refreshes every 2 s, keeping open
+  rows open.
+- **Menu:** Show connections, Manage whitelist…, Start/Stop Phoswire,
+  Learning mode, and Exit tray icon.
+- **Whitelist window:** lists every rule with its tags, an Inbound switch
+  and a remove button, plus the built-in rules. "Add program…" opens the
+  file dialog and warns before trusting a path users other than root can
+  change.
+
+Nothing graphical runs as root. The tray reads over the viewer socket, and
+each change runs `phoswire` through `pkexec`. The polkit policy `install`
+puts in place asks for an administrator's password, once for a few
+minutes of changes, so the tray can do no more than the command line.
 
 ## Inbound
 
@@ -170,17 +192,21 @@ service reads the field offsets from `/sys/kernel/btf/vmlinux` at start
 |---|---|
 | `phoswire-ebpf` | The kernel side: four `cgroup/sock_addr` programs (`connect4/6`, `sendmsg4/6`). |
 | `phoswire-common` | Types shared by both sides (`ExeKey`, `Event`, config slots, rights). |
+| `phoswire-tray` | The tray icon and its windows (GTK 4, libadwaita, ksni). `window.rs`, `manage.rs`, `names.rs`, `icon.rs` and `control.rs` mirror the Windows tray's `view.rs`, `manage.rs`, `names.rs`, `icon.rs` and `control.rs`. |
 | `phoswire` | The service and command line. `service.rs`, `config.rs`, `ipc.rs` and `conns.rs` mirror the Windows modules of the same names; `engine.rs` and `procs.rs` take the place of `wfp.rs` and `win.rs`; `systemd.rs` takes the place of the Windows service plumbing. |
 
 ## Building
 
-Needs the nightly toolchain with `rust-src`, and `bpf-linker` in `PATH`:
+Needs the nightly toolchain with `rust-src`, and `bpf-linker` in `PATH`.
+The tray also needs the GTK 4 and libadwaita development files:
 
 ```sh
 rustup toolchain install nightly --component rust-src
 # bpf-linker: see https://github.com/aya-rs/bpf-linker#installation
-cargo build --release
+sudo apt install libgtk-4-dev libadwaita-1-dev     # for the tray
+cargo build --release        # without GTK: cargo build --release -p phoswire
 cargo test --release
+sudo ./target/release/phoswire install --learning --hours 8   # installs the tray too
 ```
 
 `AYA_BUILD_SKIP=1 cargo build` skips the eBPF part. That's useful for

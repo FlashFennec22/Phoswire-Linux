@@ -131,6 +131,11 @@ fn run(command: Command) -> Result<(), String> {
         Command::Status => Request::Status,
         Command::Mode { mode, hours } => Request::SetMode { mode, hours },
         Command::Allow { path, exact, inbound, outbound_only } => {
+            // A version pattern names an existing rule (to change inbound).
+            if path.contains('*') {
+                print_reply(ipc::request(&Request::Allow { path, exact, inbound, outbound_only })?)?;
+                return Ok(());
+            }
             let resolved = procs::resolve_path(&path)?;
             let given = std::path::absolute(&path).map_err(|e| format!("{path}: {e}"))?;
             if given != std::path::Path::new(&resolved) {
@@ -140,7 +145,12 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::Remove { target } => match target.parse::<usize>() {
             Ok(index) => Request::RemoveIndex { index },
-            Err(_) => Request::Remove { path: procs::resolve_path(&target).unwrap_or(target) },
+            // As written (made absolute, links kept): rules can name a path
+            // through a link, as Flatpak ones do through `active`. The
+            // service also tries the path with links resolved.
+            Err(_) => Request::Remove {
+                path: std::path::absolute(&target).map(|p| p.to_string_lossy().into_owned()).unwrap_or(target),
+            },
         },
         Command::List => Request::List,
         Command::Blocked { clear: true } => Request::ClearBlocked,

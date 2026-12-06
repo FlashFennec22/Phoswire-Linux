@@ -11,6 +11,31 @@ use crate::config::{self, Config, Mode};
 pub const UNIT_NAME: &str = "phoswire.service";
 pub const UNIT_PATH: &str = "/etc/systemd/system/phoswire.service";
 pub const INSTALLED_EXE: &str = "/usr/local/sbin/phoswire";
+pub const APP_ID: &str = "io.github.flashfennec22.Phoswire";
+pub const INSTALLED_TRAY: &str = "/usr/local/bin/phoswire-tray";
+
+/// The tray and windows: where `install` puts each file, and what goes in it.
+/// The tray binary is copied from beside this one, if it was built.
+const DESKTOP_FILES: &[(&str, &str)] = &[
+    (
+        "/usr/local/share/applications/io.github.flashfennec22.Phoswire.desktop",
+        include_str!("../../assets/io.github.flashfennec22.Phoswire.desktop"),
+    ),
+    // Starts the tray icon at sign-in, for every user.
+    (
+        "/etc/xdg/autostart/io.github.flashfennec22.Phoswire.desktop",
+        include_str!("../../assets/io.github.flashfennec22.Phoswire-autostart.desktop"),
+    ),
+    (
+        "/usr/local/share/icons/hicolor/scalable/apps/io.github.flashfennec22.Phoswire.svg",
+        include_str!("../../assets/io.github.flashfennec22.Phoswire.svg"),
+    ),
+    // polkit reads actions only from here, not from /usr/local.
+    (
+        "/usr/share/polkit-1/actions/io.github.flashfennec22.Phoswire.policy",
+        include_str!("../../assets/io.github.flashfennec22.Phoswire.policy"),
+    ),
+];
 
 /// What the service may do, beyond running as root. Kept apart from the
 /// rest of the unit so that `phoswire hardening` can print it and the demo
@@ -139,17 +164,20 @@ pub fn install(learning: bool, hours: Option<u32>) -> Result<String, String> {
     let target = PathBuf::from(INSTALLED_EXE);
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     if !same_file(&current, &target) {
-        // Copy beside it and rename over, so a running copy is never torn.
-        let tmp = target.with_extension("new");
-        fs::copy(&current, &tmp).map_err(|e| format!("copying to {}: {e}", tmp.display()))?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &target).map_err(|e| format!("installing {}: {e}", target.display()))?;
+        put(&current, &target, 0o755)?;
     }
     fs::write(UNIT_PATH, unit()).map_err(|e| format!("writing {UNIT_PATH}: {e}"))?;
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "--now", UNIT_NAME]).map_err(|e| format!("installed, but {e}"))?;
 
     let mut msg = format!("installed and started ({})", target.display());
+    match install_tray(&current) {
+        Ok(Some(tray)) => msg.push_str(&format!(
+            "\ntray icon installed ({tray}); it starts at the next sign-in, or now with `phoswire-tray &`"
+        )),
+        Ok(None) => msg.push_str("\nno tray icon: build it with `cargo build --release -p phoswire-tray` and install again"),
+        Err(e) => msg.push_str(&format!("\nwarning: the tray icon could not be installed: {e}")),
+    }
     if fresh && !learning {
         msg.push_str(
             "\nThe whitelist is empty, so no program can connect outside this machine (name lookups and DHCP \
@@ -158,6 +186,42 @@ pub fn install(learning: bool, hours: Option<u32>) -> Result<String, String> {
         );
     }
     Ok(msg)
+}
+
+/// Copies `path` to `target` through a temporary file beside it, so that a
+/// running copy is never torn.
+fn put(path: &Path, target: &Path, mode: u32) -> Result<(), String> {
+    if let Some(dir) = target.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    }
+    let tmp = target.with_extension("new");
+    fs::copy(path, &tmp).map_err(|e| format!("copying to {}: {e}", tmp.display()))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, target).map_err(|e| format!("installing {}: {e}", target.display()))
+}
+
+/// Installs the tray binary from beside `current` with its launcher,
+/// autostart entry, icon and polkit policy. `None` if it was not built.
+fn install_tray(current: &Path) -> Result<Option<&'static str>, String> {
+    let built = current.with_file_name("phoswire-tray");
+    if !built.is_file() {
+        return Ok(None);
+    }
+    if !same_file(&built, Path::new(INSTALLED_TRAY)) {
+        put(&built, Path::new(INSTALLED_TRAY), 0o755)?;
+    }
+    for (path, contents) in DESKTOP_FILES {
+        let path = Path::new(path);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        }
+        fs::write(path, contents).map_err(|e| format!("writing {}: {e}", path.display()))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).map_err(|e| e.to_string())?;
+    }
+    // Menus and docks pick up the new launcher and icon.
+    let _ = Command::new("gtk-update-icon-cache").args(["-q", "-t", "/usr/local/share/icons/hicolor"]).status();
+    let _ = Command::new("update-desktop-database").arg("-q").arg("/usr/local/share/applications").status();
+    Ok(Some(INSTALLED_TRAY))
 }
 
 pub fn uninstall() -> Result<String, String> {
@@ -172,6 +236,10 @@ pub fn uninstall() -> Result<String, String> {
     let current = std::env::current_exe().unwrap_or_default();
     if !same_file(&current, Path::new(INSTALLED_EXE)) {
         let _ = fs::remove_file(INSTALLED_EXE);
+    }
+    let _ = fs::remove_file(INSTALLED_TRAY);
+    for (path, _) in DESKTOP_FILES {
+        let _ = fs::remove_file(path);
     }
     Ok(format!("uninstalled; the whitelist is kept in {}", Config::dir().display()))
 }

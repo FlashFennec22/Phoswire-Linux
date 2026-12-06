@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Phoswire tray icon
+Comment=The Phoswire icon in the system tray
+Exec=/usr/local/bin/phoswire-tray --hidden
+Icon=io.github.flashfennec22.Phoswire
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

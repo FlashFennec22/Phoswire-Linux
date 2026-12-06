@@ -355,10 +355,19 @@ impl Core {
                 if !path.starts_with('/') {
                     return Err(format!("{path}: give the full path"));
                 }
+                // A version pattern can only be named to change a rule it
+                // already is (inbound on or off); patterns are made by
+                // allowing one version of the program.
+                let pattern = is_pattern(&path);
+                if pattern && self.cfg.find(&path).is_none() {
+                    return Err(format!("{path} is not a rule; allow one version of the program to make a pattern"));
+                }
                 // Validate up front so a typo is an error, not a silent no-op.
-                procs::exe_key(Path::new(&path), &mut Mounts::new())?;
+                if !pattern {
+                    procs::exe_key(Path::new(&path), &mut Mounts::new())?;
+                }
                 let names = std::fs::metadata(&path).map(|m| m.nlink()).unwrap_or(1);
-                let target = match exact {
+                let target = match exact || pattern {
                     true => path.clone(),
                     false => versioned(&path).unwrap_or_else(|| path.clone()),
                 };
@@ -408,7 +417,12 @@ impl Core {
                 done(msg)
             }
             Request::Remove { path } => {
-                let index = self.cfg.find_matching(&path).ok_or_else(|| format!("no rule for {path}"))?;
+                let resolved = std::fs::canonicalize(&path).ok().map(|p| p.to_string_lossy().into_owned());
+                let index = self
+                    .cfg
+                    .find_matching(&path)
+                    .or_else(|| resolved.and_then(|r| self.cfg.find_matching(&r)))
+                    .ok_or_else(|| format!("no rule for {path}"))?;
                 self.remove_at(index)
             }
             Request::RemoveIndex { index } => {

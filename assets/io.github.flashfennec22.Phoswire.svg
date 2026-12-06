@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Phoswire: a pink neon ring with a soft glow, as drawn for the tray (icon.rs). -->
+  <defs>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+  </defs>
+  <circle cx="64" cy="64" r="36" fill="none" stroke="#ff18a0" stroke-opacity="0.75" stroke-width="24" filter="url(#glow)"/>
+  <circle cx="64" cy="64" r="36" fill="none" stroke="#ff3ebe" stroke-width="18"/>
+  <circle cx="64" cy="64" r="36" fill="none" stroke="#ffd6f4" stroke-width="7"/>
+</svg>
