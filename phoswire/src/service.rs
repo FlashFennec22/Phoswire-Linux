@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -71,6 +72,10 @@ pub struct Core {
     /// Identities seen while learning that could not be tied to a path, so
     /// each is reported once rather than on every connection.
     unlearnable: HashSet<ExeKey>,
+    /// The path each identity was last seen running from. A process that
+    /// is blocked often gives up and exits before its later events are
+    /// handled; this still names its program then.
+    seen: HashMap<ExeKey, (String, bool)>,
     counters: Counters,
     /// Why the data directory cannot be trusted. While set, nothing is read
     /// from or written to it and the configuration lives in memory only.
@@ -131,6 +136,7 @@ impl Core {
             unresolved: Vec::new(),
             blocked: HashMap::new(),
             unlearnable: HashSet::new(),
+            seen: HashMap::new(),
             counters: Counters::default(),
             storage_problem,
             unsaved: false,
@@ -288,6 +294,7 @@ impl Core {
                 }
                 // Validate up front so a typo is an error, not a silent no-op.
                 procs::exe_key(Path::new(&path), &mut Mounts::new())?;
+                let names = std::fs::metadata(&path).map(|m| m.nlink()).unwrap_or(1);
                 let mut new = self.cfg.clone();
                 let added = new.add(path.clone(), Source::Manual);
                 if !added {
@@ -302,6 +309,15 @@ impl Core {
                         "\nnote: users other than root can replace this file, and whatever they put there \
                          would be allowed too",
                     );
+                }
+                if names > 1 {
+                    // Rules end up naming files, not paths, so every hard
+                    // link to the file is the same program to the kernel.
+                    msg.push_str(&format!(
+                        "\nnote: this file has {} other name(s) (hard links), and the rule allows the program \
+                         under any of them",
+                        names - 1
+                    ));
                 }
                 done(msg)
             }
@@ -384,7 +400,7 @@ impl Core {
         if !identified {
             self.counters.unidentified += 1;
         }
-        let path = identified.then(|| program_of(&ev)).flatten();
+        let path = if identified { self.program_of(&ev) } else { None };
 
         if ev.verdict == verdict::LEARNED {
             self.counters.learning_allowed += 1;
@@ -430,6 +446,21 @@ impl Core {
             None => format!("{} (pid {}, program not identified)", comm(&ev), ev.pid),
         };
         self.record_block(subject, &ev);
+    }
+
+    /// The path of the program behind an event: from the process if it is
+    /// still running, else from where the same file was last seen running.
+    fn program_of(&mut self, ev: &Event) -> Option<(String, bool)> {
+        match running_program(ev) {
+            Some(found) => {
+                if self.seen.len() >= 4096 {
+                    self.seen.clear();
+                }
+                self.seen.insert(ev.key, found.clone());
+                Some(found)
+            }
+            None => self.seen.get(&ev.key).cloned(),
+        }
     }
 
     fn allow_key(&mut self, key: ExeKey, path: &str, what: &str) {
@@ -551,9 +582,9 @@ fn builtin() -> Vec<String> {
         .collect()
 }
 
-/// The path of the program that made a connection, if the process is still
+/// The path of the program that made a connection if the process is still
 /// running it, and whether that file has since been replaced.
-fn program_of(ev: &Event) -> Option<(String, bool)> {
+fn running_program(ev: &Event) -> Option<(String, bool)> {
     let (path, deleted) = procs::process_exe(ev.pid)?;
     // The pid may have exec'd something else, or been reused, since.
     (procs::pid_exe_key(ev.pid, &mut Mounts::new())? == ev.key).then_some((path, deleted))

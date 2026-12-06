@@ -100,7 +100,14 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::Status => Request::Status,
         Command::Mode { mode, hours } => Request::SetMode { mode, hours },
-        Command::Allow { path } => Request::Allow { path: procs::resolve_path(&path)? },
+        Command::Allow { path } => {
+            let resolved = procs::resolve_path(&path)?;
+            let given = std::path::absolute(&path).map_err(|e| format!("{path}: {e}"))?;
+            if given != std::path::Path::new(&resolved) {
+                println!("note: {path} is a link to {resolved}; the rule is for that file");
+            }
+            Request::Allow { path: resolved }
+        }
         Command::Remove { target } => match target.parse::<usize>() {
             Ok(index) => Request::RemoveIndex { index },
             Err(_) => Request::Remove { path: procs::resolve_path(&target).unwrap_or(target) },

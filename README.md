@@ -108,6 +108,10 @@ user; it asks for sudo once.
 
 - **Inbound** isn't filtered yet. The Windows version blocks inbound by
   default; that would need `cgroup/bind*` or `cgroup_skb/ingress`.
+- **Hard links share a rule.** Rules end up naming files, so every name of
+  a hard-linked file counts as the same program. On Pop!_OS 26.04 the 116
+  coreutils commands are all one file, so allowing `env` allows `ls`,
+  `cat` and the rest too. `allow` warns when a file has other names.
 - **Interpreters.** Whitelisting `python3` allows every Python script.
   systemd cgroups (`app-….scope`, Flatpak app IDs) could add a finer identity.
 - **Programs that exit almost at once while learning.** If the process is
