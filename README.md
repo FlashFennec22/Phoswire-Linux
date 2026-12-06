@@ -5,7 +5,7 @@ application firewall with a learning mode, to Linux: a service, a command
 line, and a tray icon with windows (GTK 4).
 
 It uses **no nftables, iptables or netfilter**. Instead, eBPF programs are
-attached to a cgroup (the root one, so the whole machine):
+attached to the root cgroup, so they apply to every process on the machine:
 
 - **Outbound:** they run on every `connect()` and every `sendmsg()` with a
   destination, for IPv4 and IPv6. A program not on the whitelist gets
