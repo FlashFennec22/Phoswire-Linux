@@ -140,8 +140,11 @@ inbound:
 How it works: incoming packets are handled outside the receiving process,
 so a hook on socket creation records which program opened each socket. A
 `cgroup_skb/ingress` program then judges packets by that program's rule.
-At start the service records the owners of sockets that were already
-open, using `pidfd_getfd` to read their cookies.
+The owner is kept in storage that belongs to the socket
+(`BPF_MAP_TYPE_SK_STORAGE`), so it goes when the socket does and no
+number of other sockets can push it out. At start the service records
+the owners of sockets that were already open, using `pidfd_getfd` to
+borrow them.
 
 **Containers:** sockets in another network namespace (Docker, Podman) are
 not filtered in either direction. Their programs can't be identified from
@@ -176,6 +179,12 @@ unit 2.5 ("OK") on its exposure scale, where a plain root service is 9.1
   denies it all IP traffic of its own. Sockets it borrows from other
   programs to look at don't count, since the restriction is on creating
   sockets.
+- **Watchdog:** the service tells systemd it is alive only while it gets
+  work done (`WatchdogSec=30`), so one that gets stuck is restarted
+  instead of leaving learning mode on for good. Files that other
+  programs control (a sandbox's `.flatpak-info`, a rule's path) are only
+  opened once they are known to be regular files, and only small ones are
+  read, so a FIFO or a device can't make it hang.
 - **Deliberately not set:** `PrivateTmp`, `ProtectHome=yes`,
   `ProtectProc`, `ProcSubset` and `PrivateNetwork`. The service must see
   every program where it really is, every process, `/proc/net`, and the
@@ -211,7 +220,14 @@ the disk:
   soon as one changes (and every 60 s regardless). When a whitelisted
   program's new version is blocked, it is allowed at once.
 - **Old copies:** the old version of a program that is still running after
-  an update stays allowed until it exits.
+  an update stays allowed until it exits. A deleted program's old path
+  is not taken on trust, since anyone can run a file from `/usr/bin/curl`
+  in a mount namespace of their own and delete it. It counts as the
+  rule's only if the service saw that very file at the rule's path, or if
+  it runs in the machine's own mount table (where nobody unprivileged
+  can put a file at a path they couldn't write anyway). A program updated
+  before the service started that runs in a sandbox is blocked until it
+  is restarted.
 - **Missing files:** a rule whose file is briefly missing keeps the
   identity it had.
 
@@ -259,8 +275,11 @@ state and sockets in temporary folders (`PHOSWIRE_STATE_DIR`,
 `PHOSWIRE_RUNTIME_DIR`), then drives it through the command line. It
 checks blocking, allowing, root-only changes, learning, program updates,
 inbound connections (from a throwaway network namespace standing in for
-another machine), removal, persistence across restarts and fail-open. Run it as your normal
-user; it asks for sudo once.
+another machine), removal, persistence across restarts and fail-open. It
+also tries to get around the whitelist: a deleted program posing as a
+whitelisted one, a socket flood against inbound filtering, and a sandbox
+whose `.flatpak-info` is a FIFO, and it reports how ICMP ping sockets fare
+on this kernel. Run it as your normal user; it asks for sudo once.
 
 ## Known gaps
 
@@ -274,4 +293,9 @@ user; it asks for sudo once.
   gone before the service can read `/proc/PID/exe`, the program is not
   learned. It's listed in `status` as unresolved, as on Windows.
 - **Not covered by these hooks:** kernel sockets (kernel WireGuard, NFS),
-  VM tap traffic, raw sockets, and the ICMP sockets `ping` uses.
+  VM tap traffic, raw sockets, and the ICMP sockets `ping` uses. Where
+  `net.ipv4.ping_group_range` lets every user open those (as many
+  distributions do), any program can send and receive ICMP echo, which can
+  carry data. Recent kernels run the connect hook for them (so `connect()`
+  then `send()` is filtered) but not the sendmsg one (so `sendto()` is
+  not); the demo shows which applies here.

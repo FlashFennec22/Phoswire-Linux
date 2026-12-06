@@ -101,6 +101,10 @@ NotifyAccess=main
 ExecStart={INSTALLED_EXE} daemon
 Restart=always
 RestartSec=1
+# The service tells systemd it is alive only while it gets work done, so
+# one stuck (on a file that never finishes reading, say) is restarted
+# rather than left frozen with learning mode never ending.
+WatchdogSec=30
 StateDirectory=phoswire
 StateDirectoryMode=0700
 RuntimeDirectory=phoswire
@@ -260,6 +264,24 @@ pub fn stop() -> Result<String, String> {
 
 /// Tells systemd the service is ready (`Type=notify`), if it is watching.
 pub fn notify_ready() {
+    notify("READY=1");
+}
+
+/// How often systemd wants to hear that the service is alive, if it runs
+/// under its watchdog (`WatchdogSec=`).
+pub fn watchdog_interval() -> Option<std::time::Duration> {
+    // Meant for this process only, not one it started.
+    if let Some(pid) = std::env::var_os("WATCHDOG_PID")
+        && pid.to_str().and_then(|p| p.parse::<u32>().ok()) != Some(std::process::id())
+    {
+        return None;
+    }
+    let usec: u64 = std::env::var("WATCHDOG_USEC").ok()?.parse().ok()?;
+    (usec > 0).then(|| std::time::Duration::from_micros(usec))
+}
+
+/// Sends `message` (`READY=1`, `WATCHDOG=1`) to systemd, if it is watching.
+pub fn notify(message: &str) {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr, UnixDatagram};
     let Some(path) = std::env::var_os("NOTIFY_SOCKET") else { return };
@@ -269,7 +291,7 @@ pub fn notify_ready() {
         None => SocketAddr::from_pathname(&path),
     };
     if let (Ok(sock), Ok(addr)) = (UnixDatagram::unbound(), addr) {
-        let _ = sock.send_to_addr(b"READY=1", &addr);
+        let _ = sock.send_to_addr(message.as_bytes(), &addr);
     }
 }
 
@@ -284,6 +306,7 @@ mod tests {
             assert!(unit.lines().any(|l| l == *line), "{line}");
         }
         assert!(unit.contains("ExecStart=/usr/local/sbin/phoswire daemon"));
+        assert!(unit.lines().any(|l| l == "WatchdogSec=30"));
         // Settings that would hide programs from the service must stay out.
         for banned in ["PrivateTmp", "ProtectHome=yes", "ProtectProc", "ProcSubset", "PrivateNetwork"] {
             assert!(!unit.contains(banned), "{banned}");
