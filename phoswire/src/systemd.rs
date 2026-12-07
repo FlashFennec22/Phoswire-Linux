@@ -184,8 +184,8 @@ pub fn install(learning: bool, hours: Option<u32>) -> Result<String, String> {
     }
     if fresh && !learning {
         msg.push_str(
-            "\nThe whitelist is empty, so no program can connect outside this machine (name lookups and DHCP \
-             still work). `phoswire mode learning --hours 8` learns what is in use; `phoswire allow PATH` adds \
+            "\nThe whitelist is empty, so no program can connect outside this machine (name lookups, DHCP \
+             and NetworkManager's connectivity check still work). `phoswire mode learning --hours 8` learns what is in use; `phoswire allow PATH` adds \
              programs one at a time.",
         );
     }

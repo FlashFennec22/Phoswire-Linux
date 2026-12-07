@@ -185,7 +185,8 @@ fn decide<const V6: bool>(ctx: &SockAddrContext, hook: u8) -> i32 {
     let rights = rights_of(&key);
     let allowed = rights & allow::ALL != 0
         || (rights & allow::DNS != 0 && matches!(port, 53 | 853 | 5353 | 5355))
-        || (rights & allow::DHCP != 0 && protocol == IPPROTO_UDP && (port == 67 || port == 547));
+        || (rights & allow::DHCP != 0 && protocol == IPPROTO_UDP && (port == 67 || port == 547))
+        || (rights & allow::CONNCHECK != 0 && protocol == IPPROTO_TCP && (port == 80 || port == 443));
 
     let learning = mode == MODE_LEARN;
     if !allowed {

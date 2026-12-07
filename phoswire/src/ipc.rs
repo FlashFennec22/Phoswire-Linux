@@ -137,7 +137,8 @@ pub struct Blocked {
 pub enum Reply {
     Done { message: String },
     Status(Status),
-    /// `builtin` lists the programs always allowed for name lookups or DHCP.
+    /// `builtin` lists the programs always allowed for name lookups, DHCP
+    /// or connectivity checks.
     Rules { rules: Vec<Rule>, builtin: Vec<String> },
     Blocked { entries: Vec<Blocked> },
     Connections { mode: Mode, apps: Vec<AppConnections> },
