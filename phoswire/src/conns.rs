@@ -59,6 +59,8 @@ pub fn collect(rules: &[Rule]) -> Vec<AppConnections> {
 
     for pid in procs::pids() {
         let Some((path, _)) = procs::process_exe(pid) else { continue };
+        // Snap rules name the `current` link, as the service makes them.
+        let path = procs::snap_current(&path).unwrap_or(path);
         let Some(&i) = by_path.get(path.as_str()) else { continue };
         let owned: Vec<&Socket> = socket_inodes(pid).iter().filter_map(|ino| sockets.get(ino)).collect();
         let listening: HashSet<u16> = owned.iter().filter(|s| s.state == STATE_LISTEN).map(|s| s.local_port).collect();

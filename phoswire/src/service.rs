@@ -60,10 +60,12 @@ pub const ESSENTIALS: &[(&str, u8, &str)] = &[
     ("/usr/sbin/dhcpcd", allow::DHCP, "DHCP"),
 ];
 
-/// The version pattern to trust in place of `path`, if `path` has a version
-/// in its name (see `patterns::version_pattern`).
+/// The rule path to trust in place of `path` so that the rule follows the
+/// program across updates: the same file through a snap's `current` link
+/// (see `procs::snap_current`), or else a version pattern if `path` has a
+/// version in its name (see `patterns::version_pattern`).
 fn versioned(path: &str) -> Option<String> {
-    patterns::version_pattern(path)
+    procs::snap_current(path).or_else(|| patterns::version_pattern(path))
 }
 
 pub fn log(msg: &str) {
@@ -87,8 +89,11 @@ pub struct Core {
     /// the path it was found at. A program replaced while it runs is
     /// recognised by this: its deleted file's old name alone proves
     /// nothing, since anyone can make a file of any name in a mount
-    /// namespace of their own and delete it.
+    /// namespace of their own and delete it. Saved in the data directory,
+    /// so that a restarted service still knows such a program.
     history: HashMap<ExeKey, String>,
+    /// `history` has changed since it was last saved.
+    history_dirty: bool,
     hooks: usize,
     cgroup: String,
     warnings: Vec<String>,
@@ -168,11 +173,19 @@ impl Core {
             && let Err(e) = cfg.save() {
                 log(&format!("saving the config failed: {e}"));
             }
+        let history = match storage_problem {
+            Some(_) => HashMap::new(),
+            None => config::history::load().unwrap_or_else(|e| {
+                log(&format!("history of whitelisted files unreadable ({e}); starting without it"));
+                HashMap::new()
+            }),
+        };
         let mut core = Core {
             cfg,
             maps,
             keys: HashMap::new(),
-            history: HashMap::new(),
+            history,
+            history_dirty: false,
             hooks: 0,
             cgroup: cgroup.display().to_string(),
             warnings: Vec::new(),
@@ -261,7 +274,10 @@ impl Core {
                 Ok(keys) if !keys.is_empty() => {
                     for (key, file) in keys {
                         grant(&mut want, key, &rule.path, rule_rights(rule));
-                        self.history.insert(key, file);
+                        if self.history.get(&key) != Some(&file) {
+                            self.history.insert(key, file);
+                            self.history_dirty = true;
+                        }
                     }
                 }
                 result => {
@@ -287,12 +303,23 @@ impl Core {
         let still_ruled = |path: &str| {
             self.cfg.find(path).is_some() || self.cfg.covers(path) || ESSENTIALS.iter().any(|(p, _, _)| *p == path)
         };
-        let stale: Vec<(ExeKey, Origin)> = self
+        let mut stale: Vec<(ExeKey, Origin)> = self
             .keys
             .iter()
             .filter(|(k, o)| !want.contains_key(k) && still_ruled(&o.path))
             .map(|(k, o)| (*k, o.clone()))
             .collect();
+        // Files rules had before the service (re)started: old copies still
+        // running after an update, which nothing else here knows about.
+        for (key, file) in &self.history {
+            if want.contains_key(key) || self.keys.contains_key(key) {
+                continue;
+            }
+            if let Some(i) = self.cfg.find_matching(file) {
+                let rule = &self.cfg.rules[i];
+                stale.push((*key, Origin { path: rule.path.clone(), rights: rule_rights(rule) }));
+            }
+        }
         let mut running: Option<HashSet<ExeKey>> = None;
         if !stale.is_empty() {
             let running = running.get_or_insert_with(|| procs::running_keys(&mut mounts));
@@ -306,6 +333,13 @@ impl Core {
             // Only identities still in use can turn up again.
             let running = running.get_or_insert_with(|| procs::running_keys(&mut mounts));
             self.history.retain(|k, _| want.contains_key(k) || running.contains(k));
+            self.history_dirty = true;
+        }
+        if self.history_dirty && self.storage_problem.is_none() {
+            match config::history::save(&self.history) {
+                Ok(()) => self.history_dirty = false,
+                Err(e) => log(&format!("saving the history of whitelisted files failed: {e}")),
+            }
         }
 
         let kernel: HashMap<ExeKey, u8> = want.iter().map(|(k, o)| (*k, o.rights)).collect();
@@ -568,20 +602,7 @@ impl Core {
         self.counters.blocked += 1;
         let subject = match &path {
             Some((p, deleted)) if self.cfg.covers(p) => {
-                if *deleted {
-                    // The old version of a whitelisted program, replaced
-                    // while it ran (possibly before Phoswire started).
-                    self.allow_key(ev.key, p, "a replaced copy that is still running");
-                } else if procs::exe_key(Path::new(p), &mut Mounts::new()).is_ok_and(|k| procs::same_file(&k, &ev.key)) {
-                    // The program was updated since the whitelist was last
-                    // resolved, and this is the new version: let it through
-                    // from now on rather than at the next refresh.
-                    self.allow_key(ev.key, p, "its new version");
-                } else {
-                    // Something at a whitelisted path we cannot account
-                    // for; look at the disk again soon.
-                    self.refresh_due = true;
-                }
+                self.recover(ev.key, p, *deleted);
                 p.clone()
             }
             Some((p, _)) => p.clone(),
@@ -589,6 +610,25 @@ impl Core {
 
         };
         self.record_block(subject, &ev);
+    }
+
+    /// A whitelisted program at `path` was blocked anyway: lets the file
+    /// `key` through as the rule's if it is the program's, and otherwise
+    /// has the disk looked at again soon.
+    fn recover(&mut self, key: ExeKey, path: &str, replaced: bool) {
+        if replaced {
+            // The old version of a whitelisted program, replaced while it
+            // ran (possibly before Phoswire started).
+            self.allow_key(key, path, "a replaced copy that is still running");
+        } else if procs::exe_key(Path::new(path), &mut Mounts::new()).is_ok_and(|k| procs::same_file(&k, &key)) {
+            // The program was updated since the whitelist was last
+            // resolved, and this is the new version: let it through from
+            // now on rather than at the next refresh.
+            self.allow_key(key, path, "its new version");
+        } else {
+            // Something at a whitelisted path we cannot account for.
+            self.refresh_due = true;
+        }
     }
 
     /// The path of the program behind an event: from the process if it is
@@ -613,7 +653,15 @@ impl Core {
         self.counters.blocked += 1;
         // `pid` opened the socket, and may be long gone.
         let subject = match self.program_of(ev.pid, ev.key) {
-            Ok((path, _)) => path,
+            Ok((path, replaced)) => {
+                // A server whose rule lets it in, running a file the kernel
+                // does not know as the rule's yet (updated, or replaced
+                // while it ran).
+                if self.cfg.find_matching(&path).is_some_and(|i| self.cfg.rules[i].inbound) {
+                    self.recover(ev.key, &path, replaced);
+                }
+                path
+            }
             Err(_) => match self.keys.get(&ev.key) {
                 Some(origin) => origin.path.clone(),
                 None => format!("program of pid {} (exited)", ev.pid),
@@ -662,13 +710,18 @@ impl Core {
         self.cgroup.strip_prefix(CGROUP_ROOT).unwrap_or(&self.cgroup).trim_end_matches('/').to_string()
     }
 
+    /// Lets file `key` do what the rule covering `path` allows (inbound
+    /// connections too if it says so), without waiting for the next
+    /// resolve.
     fn allow_key(&mut self, key: ExeKey, path: &str, what: &str) {
-        if self.keys.contains_key(&key) {
+        let rights = self.cfg.find_matching(path).map_or(allow::ALL, |i| rule_rights(&self.cfg.rules[i]));
+        if self.keys.get(&key).is_some_and(|o| o.rights & rights == rights) {
             return;
         }
-        match self.maps.add(key, allow::ALL) {
+        match self.maps.add(key, rights) {
             Ok(()) => {
-                self.keys.insert(key, Origin { path: path.to_string(), rights: allow::ALL });
+                let origin = self.keys.entry(key).or_insert_with(|| Origin { path: path.to_string(), rights: 0 });
+                origin.rights |= rights;
                 log(&format!("{path}: allowing {what}"));
             }
             Err(e) => log(&format!("{path}: allowing {what} failed: {e}")),
@@ -866,8 +919,10 @@ fn builtin() -> Vec<String> {
 ///
 /// The path is the one on this machine, so that a rule made from it can be
 /// resolved: a Flatpak app's `/app/bin/x` becomes the app's folder on the
-/// host. A process whose file is nowhere to be seen from here (in a
-/// container, say) is `Foreign`.
+/// host, and a snap's revision folder becomes its `current` link (with the
+/// file counted as replaced if the snap has been refreshed since). A
+/// process whose file is nowhere to be seen from here (in a container,
+/// say) is `Foreign`.
 ///
 /// Every path returned is one the file is known to have had on this
 /// machine. A file still in place is looked up at its path. A deleted one
@@ -895,11 +950,16 @@ fn running_program(pid: u32, key: ExeKey, history: &HashMap<ExeKey, String>) -> 
         return Err(Unnamed::Unverified);
     }
     let path = procs::host_path(pid, &path).unwrap_or(path);
-    if procs::exe_key(Path::new(&path), &mut mounts).is_ok_and(|k| procs::same_file(&k, &key)) {
-        Ok((path, false))
-    } else {
-        Err(Unnamed::Foreign)
+    if !procs::exe_key(Path::new(&path), &mut mounts).is_ok_and(|k| procs::same_file(&k, &key)) {
+        return Err(Unnamed::Foreign);
     }
+    // Found at the revision's own path on this machine, where only root
+    // can mount a snap: it is that snap, refreshed since or not.
+    if let Some(current) = procs::snap_current(&path) {
+        let refreshed = !procs::exe_key(Path::new(&current), &mut mounts).is_ok_and(|k| procs::same_file(&k, &key));
+        return Ok((current, refreshed));
+    }
+    Ok((path, false))
 }
 
 /// What the service would record for process `pid`, for `phoswire whois`.

@@ -152,15 +152,7 @@ impl Config {
 
     /// Writes atomically so a crash never leaves a truncated whitelist behind.
     pub fn save(&self) -> io::Result<()> {
-        use io::Write;
-        let tmp = Self::dir().join("config.json.tmp");
-        // Never write through a leftover: always a brand-new file of our own.
-        let _ = fs::remove_file(&tmp);
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        file.write_all(&serde_json::to_vec_pretty(self).map_err(io::Error::other)?)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, Self::file())
+        write_atomic(&Self::file(), &serde_json::to_vec_pretty(self).map_err(io::Error::other)?)
     }
 
     pub fn find(&self, path: &str) -> Option<usize> {
@@ -224,6 +216,81 @@ impl Config {
             }
         }
         self.rules = merged;
+    }
+}
+
+/// Replaces `path` with `bytes` in one step, through a brand-new file of
+/// our own next to it (never writing through a leftover).
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let _ = fs::remove_file(&tmp);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)
+}
+
+/// Every identity a rule's file has been found to have, and the path it
+/// was found at (`Core::history` in the service), kept across restarts.
+/// Without it, a program updated while it runs is a stranger to a service
+/// that restarts before the program does: its file is gone from the rule's
+/// path, and a deleted file's old name proves nothing by itself.
+///
+/// Lives in the data directory, which only root can change, so an entry is
+/// as trustworthy as the resolve that made it.
+pub mod history {
+    use std::collections::HashMap;
+    use std::{fs, io};
+
+    use phoswire_common::ExeKey;
+    use serde::{Deserialize, Serialize};
+
+    use super::Config;
+
+    #[derive(Serialize, Deserialize)]
+    struct Entry {
+        dev: u64,
+        ino: u64,
+        generation: u32,
+        path: String,
+    }
+
+    fn file() -> std::path::PathBuf {
+        Config::dir().join("history.json")
+    }
+
+    pub fn to_json(history: &HashMap<ExeKey, String>) -> Vec<u8> {
+        let mut entries: Vec<Entry> = history
+            .iter()
+            .map(|(k, p)| Entry { dev: k.dev, ino: k.ino, generation: k.generation, path: p.clone() })
+            .collect();
+        entries.sort_by(|a, b| (&a.path, a.dev, a.ino).cmp(&(&b.path, b.dev, b.ino)));
+        serde_json::to_vec_pretty(&entries).unwrap_or_default()
+    }
+
+    pub fn from_json(bytes: &[u8]) -> serde_json::Result<HashMap<ExeKey, String>> {
+        let entries: Vec<Entry> = serde_json::from_slice(bytes)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| (ExeKey { dev: e.dev, ino: e.ino, generation: e.generation, _pad: 0 }, e.path))
+            .collect())
+    }
+
+    /// Empty if there is none yet.
+    pub fn load() -> io::Result<HashMap<ExeKey, String>> {
+        match fs::read(file()) {
+            Ok(bytes) => from_json(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save(history: &HashMap<ExeKey, String>) -> io::Result<()> {
+        super::write_atomic(&file(), &to_json(history))
     }
 }
 
@@ -321,6 +388,19 @@ mod tests {
         assert!(path_protected("/usr/bin/env"));
         assert!(!path_protected("/tmp/anything"));
         assert!(!path_protected("relative/path"));
+    }
+
+    #[test]
+    fn history_round_trips() {
+        use phoswire_common::{ExeKey, GEN_ANY};
+        let key = |ino, generation| ExeKey { dev: (254 << 20) | 1, ino, generation, _pad: 0 };
+        let before = std::collections::HashMap::from([
+            (key(12, 7), "/usr/bin/curl".to_string()),
+            (key(13, GEN_ANY), "/snap/firefox/current/usr/lib/firefox/firefox".to_string()),
+        ]);
+        let after = history::from_json(&history::to_json(&before)).unwrap();
+        assert_eq!(after, before);
+        assert!(history::from_json(b"{not json").is_err());
     }
 
     #[test]
