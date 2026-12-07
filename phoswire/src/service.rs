@@ -51,10 +51,20 @@ static PROGRESS: AtomicU64 = AtomicU64::new(0);
 /// and DHCP Client services are in the Windows version. Without them,
 /// normal mode with a fresh whitelist would leave the machine without name
 /// lookups or an address. Only those that exist are used.
+///
+/// NetworkManager also checks whether the network reaches the Internet by
+/// fetching a web page (`[connectivity]` in its configuration), looking the
+/// host up itself where systemd-resolved is not in use. Blocked, that makes
+/// the desktop report limited connectivity and apps that ask it act
+/// offline, whitelisted or not.
 pub const ESSENTIALS: &[(&str, u8, &str)] = &[
     ("/usr/lib/systemd/systemd-resolved", allow::DNS, "name lookups"),
     ("/usr/sbin/dnsmasq", allow::DNS, "name lookups"),
-    ("/usr/sbin/NetworkManager", allow::DHCP, "DHCP"),
+    (
+        "/usr/sbin/NetworkManager",
+        allow::DHCP | allow::DNS | allow::CONNCHECK,
+        "DHCP, name lookups and connectivity checks",
+    ),
     ("/usr/lib/systemd/systemd-networkd", allow::DHCP, "DHCP"),
     ("/usr/sbin/dhclient", allow::DHCP, "DHCP"),
     ("/usr/sbin/dhcpcd", allow::DHCP, "DHCP"),

@@ -45,7 +45,7 @@ impl ManageWindow {
         let page = gtk::Box::new(gtk::Orientation::Vertical, 6);
         page.append(&rules);
         let always = gtk::Label::builder()
-            .label("Always allowed, for name lookups and DHCP only")
+            .label("Always allowed, for name lookups, DHCP and connectivity checks only")
             .xalign(0.0)
             .margin_top(18)
             .css_classes(["heading"])

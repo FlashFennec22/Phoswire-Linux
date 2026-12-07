@@ -73,6 +73,10 @@ The commands and their output follow the Windows version. Differences:
   that do them for everyone: systemd-resolved (and dnsmasq) for DNS, and
   NetworkManager, systemd-networkd, dhclient or dhcpcd for DHCP. These
   match Windows' DNS Client and DHCP rules, and `list` shows them.
+  NetworkManager may also make its connectivity check (TCP to port 80 or
+  443) and its own name lookups. Without that check the desktop reports
+  limited connectivity, and apps that ask NetworkManager whether they are
+  online act offline even when they are whitelisted.
 - **Version patterns cover files as well as folders.** As on Windows, a
   rule for a program with a version number in its path follows it across
   updates: `/opt/app/app-1.2.3/bin/app` becomes `/opt/app/app-*/bin/app`.

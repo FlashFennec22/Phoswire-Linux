@@ -42,6 +42,11 @@ pub mod allow {
     pub const DHCP: u8 = 4;
     /// Unsolicited inbound connections too (servers), with `ALL`.
     pub const INBOUND: u8 = 8;
+    /// Connectivity checks only: TCP to port 80 or 443. NetworkManager
+    /// fetches a known web page to tell whether the network reaches the
+    /// Internet; when it cannot, desktops report limited connectivity and
+    /// apps that ask it whether they are online act offline.
+    pub const CONNCHECK: u8 = 16;
 }
 
 /// Slots of the `CONFIG` array map.
