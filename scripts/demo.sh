@@ -344,6 +344,27 @@ echo; echo "=== 7. Restart: the whitelist was saved"
 start
 expect ok "python tcp" "${PYTCP[@]}"
 expect blocked "curl" "${CURL[@]}"
+
+# An old copy of $WORK/py runs in a mount namespace of its own (as daemons
+# under systemd's sandboxing and Flatpak apps do). The service stops, py is
+# updated, and the service starts again: the old copy's file is now deleted
+# and was never seen by this run of the service, which must still know it
+# from the history it saved.
+echo; echo "=== 7b. An old copy of an updated program, across a restart"
+sudo unshare -m runuser -u "$USER" -- sh -c 'echo $$ > "$1/cgroup.procs" && shift && exec "$@"' sh "$CG" \
+    "$WORK/py" -c "import os, socket, time
+while not os.path.exists('$WORK/go'): time.sleep(0.1)
+socket.create_connection(('1.1.1.1', 443), 5)" > "$WORK/old2.out" 2>&1 && echo ok >> "$WORK/old2.out" &
+OLD=$!
+sleep 0.5
+stop
+cp "$WORK/py" "$WORK/py.new" && mv "$WORK/py.new" "$WORK/py"
+start
+touch "$WORK/go"
+wait $OLD
+if grep -q '^ok$' "$WORK/old2.out"; then echo "  PASS  sandboxed old copy after update and restart: ok"
+else echo "  FAIL  sandboxed old copy after update and restart: blocked"; sed 's/^/        /' "$WORK/old2.out"; FAILED=1; fi
+expect ok "new copy after update and restart" "$WORK/py" -c "import socket; socket.create_connection(('1.1.1.1', 443), 5)"
 stop
 
 echo; echo "=== 8. Fail-open: after stopping, nothing is filtered"

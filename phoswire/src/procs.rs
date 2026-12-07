@@ -232,6 +232,38 @@ fn follow_active(base: &str, commit: &str) -> String {
     }
 }
 
+/// Where snapd mounts snaps: `/snap`, or `/var/lib/snapd/snap` on
+/// distributions that keep `/` clear of it (Fedora, Arch).
+const SNAP_ROOTS: [&str; 2] = ["/snap", "/var/lib/snapd/snap"];
+
+/// For a file in a snap, `/snap/<name>/<revision>/...`, the same file
+/// through the `current` link snapd keeps pointing at the installed
+/// revision, so that a rule follows the snap across refreshes (which mount
+/// each revision under a number of its own). `None` for other paths, and
+/// where there is no `current` link.
+///
+/// Only root can mount snaps, so a file found at such a path on this
+/// machine really is part of that snap.
+pub fn snap_current(path: &str) -> Option<String> {
+    SNAP_ROOTS.iter().find_map(|root| snap_current_in(root, path))
+}
+
+fn snap_current_in(root: &str, path: &str) -> Option<String> {
+    let rest = path.strip_prefix(root)?.strip_prefix('/')?;
+    let mut parts = rest.splitn(3, '/');
+    let (name, revision, file) = (parts.next()?, parts.next()?, parts.next()?);
+    // Store revisions are numbers; local installs (`snap try`, `--dangerous`) are x1, x2...
+    let digits = revision.strip_prefix('x').unwrap_or(revision);
+    if name.is_empty() || file.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let current = format!("{root}/{name}/current");
+    match fs::symlink_metadata(&current) {
+        Ok(m) if m.file_type().is_symlink() => Some(format!("{current}/{file}")),
+        _ => None,
+    }
+}
+
 /// True if process `pid` is in cgroup `scope` (a path below the cgroup
 /// root, such as `/user.slice/...`) or one below it.
 pub fn in_cgroup(pid: u32, scope: &str) -> bool {
@@ -322,6 +354,33 @@ mod tests {
         // Not in a sandbox, or not a sandboxed path: no translation.
         assert_eq!(host_path(std::process::id(), "/app/bin/x"), None);
         assert_eq!(host_path(std::process::id(), "/home/a/x"), None);
+    }
+
+    #[test]
+    fn snap_revisions_become_the_current_link() {
+        let root = std::env::temp_dir().join(format!("phoswire-snap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let snap = root.join("firefox");
+        fs::create_dir_all(snap.join("5432/usr/lib/firefox")).unwrap();
+        let root_s = root.to_str().unwrap();
+        let file = format!("{root_s}/firefox/5432/usr/lib/firefox/firefox");
+        assert_eq!(snap_current_in(root_s, &file), None, "no link yet: left alone");
+        std::os::unix::fs::symlink("5432", snap.join("current")).unwrap();
+        let current = format!("{root_s}/firefox/current/usr/lib/firefox/firefox");
+        assert_eq!(snap_current_in(root_s, &file).as_deref(), Some(current.as_str()));
+        let local = format!("{root_s}/firefox/x2/usr/lib/firefox/firefox");
+        assert_eq!(snap_current_in(root_s, &local).as_deref(), Some(current.as_str()));
+        for other in [
+            current.clone(),
+            format!("{root_s}/firefox/5432"),
+            format!("{root_s}/firefox/54a2/usr/bin/x"),
+            format!("{root_s}/firefox/x/usr/bin/x"),
+            format!("{root_s}x/firefox/5432/usr/bin/x"),
+            "/usr/bin/firefox".to_string(),
+        ] {
+            assert_eq!(snap_current_in(root_s, &other), None, "{other}");
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

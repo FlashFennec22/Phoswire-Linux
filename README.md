@@ -90,11 +90,19 @@ The commands and their output follow the Windows version. Differences:
   (`~/.local/share/flatpak/app/<id>/x86_64/stable/active/files/bin/...`)
   therefore follows updates. A translated path is only accepted if the
   file there is the one actually running.
+- **Snaps are whitelisted through their `current` link.** snapd mounts
+  each revision of a snap under a number of its own
+  (`/snap/firefox/5432/...`) and refreshes them several times a day, so a
+  rule names `/snap/firefox/current/...` instead and follows refreshes.
+  Rules saved for one revision are moved to the `current` form when the
+  service starts; `allow --exact` keeps one revision.
 - **The service starts before the network does** (`network-pre.target`),
   so nothing gets out unfiltered while the machine boots.
 
 Files: the whitelist is in `/var/lib/phoswire/config.json` (root only, same
-format as on Windows). The sockets are in `/run/phoswire`, and the log is
+format as on Windows). Next to it, `history.json` remembers which files
+the rules have stood for, so that the old copy of an updated program is
+still recognised after the service restarts. The sockets are in `/run/phoswire`, and the log is
 in the journal (`journalctl -u phoswire`).
 
 ## The tray icon
@@ -220,14 +228,15 @@ the disk:
   soon as one changes (and every 60 s regardless). When a whitelisted
   program's new version is blocked, it is allowed at once.
 - **Old copies:** the old version of a program that is still running after
-  an update stays allowed until it exits. A deleted program's old path
+  an update stays allowed, with the same rights (inbound included), until
+  it exits, even across restarts of the service. A deleted program's old path
   is not taken on trust, since anyone can run a file from `/usr/bin/curl`
   in a mount namespace of their own and delete it. It counts as the
   rule's only if the service saw that very file at the rule's path, or if
   it runs in the machine's own mount table (where nobody unprivileged
   can put a file at a path they couldn't write anyway). A program updated
-  before the service started that runs in a sandbox is blocked until it
-  is restarted.
+  before the service ever saw its file, that runs in a sandbox, is
+  blocked until it is restarted.
 - **Missing files:** a rule whose file is briefly missing keeps the
   identity it had.
 
