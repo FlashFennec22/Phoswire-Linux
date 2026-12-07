@@ -24,6 +24,14 @@ SVC=""   # pattern matching the service process while it runs
 if [ -n "$(find phoswire phoswire-common phoswire-ebpf -name '*.rs' -newer "$BIN" -print -quit)" ]; then
     echo "the binary is older than the source; run cargo build --release first"; exit 1
 fi
+# An installed Phoswire is attached to the root cgroup, so it sees the
+# demo's test programs too: while it is learning, it would add them to the
+# real whitelist, where their paths in /tmp are anyone's to fill.
+if env -u PHOSWIRE_RUNTIME_DIR "$BIN" status 2>/dev/null | grep -q '^ *mode: *learning'; then
+    echo "the installed Phoswire is in learning mode and would learn the demo's test programs."
+    echo "Run the demo once learning is over, or switch now: sudo phoswire mode normal"
+    exit 1
+fi
 sudo -v || exit 1
 
 cleanup() {

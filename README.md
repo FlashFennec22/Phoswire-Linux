@@ -292,7 +292,17 @@ another machine), removal, persistence across restarts and fail-open. It
 also tries to get around the whitelist: a deleted program posing as a
 whitelisted one, a socket flood against inbound filtering, and a sandbox
 whose `.flatpak-info` is a FIFO, and it reports how ICMP ping sockets fare
-on this kernel. Run it as your normal user; it asks for sudo once.
+on this kernel. Run it as your normal user; it asks for sudo once. It
+refuses to run while an installed Phoswire is learning, which would add
+the demo's test programs to the real whitelist.
+
+`scripts/nm-test.sh` checks, on the machine's real network, that
+NetworkManager works with only the rights Phoswire always gives it, and
+with no more: a forced connectivity check, a fresh DHCP lease (the
+connection is brought down and up, so the network drops for a few
+seconds), and a connectivity check moved to port 8080, which must be
+blocked. It removes NetworkManager's own whitelist rule if learning added
+one, and puts it back if anything fails.
 
 ## Known gaps
 
