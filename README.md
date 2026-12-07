@@ -70,8 +70,9 @@ The commands and their output follow the Windows version. Differences:
 - **Changing things needs root; looking doesn't.** Read-only commands use
   a socket anyone may open, as the tray will.
 - **Name lookups and DHCP are always allowed**, but only for the programs
-  that do them for everyone: systemd-resolved (and dnsmasq) for DNS, and
-  NetworkManager, systemd-networkd, dhclient or dhcpcd for DHCP. These
+  that do them for everyone: systemd-resolved, dnsmasq and avahi-daemon
+  for DNS and mDNS (`.local` names, printers and other devices on the
+  network), and NetworkManager, systemd-networkd, dhclient or dhcpcd for DHCP. These
   match Windows' DNS Client and DHCP rules, and `list` shows them.
   NetworkManager may also make its connectivity check (TCP to port 80 or
   443) and its own name lookups. Without that check the desktop reports
@@ -147,7 +148,7 @@ inbound:
   mDNS discovery).
 - **Never filtered:** traffic from this machine to itself, whatever the
   address. Also DHCP replies to the DHCP clients, and mDNS and LLMNR to
-  systemd-resolved.
+  systemd-resolved and avahi-daemon.
 
 How it works: incoming packets are handled outside the receiving process,
 so a hook on socket creation records which program opened each socket. A

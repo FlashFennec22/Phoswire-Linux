@@ -57,9 +57,13 @@ static PROGRESS: AtomicU64 = AtomicU64::new(0);
 /// host up itself where systemd-resolved is not in use. Blocked, that makes
 /// the desktop report limited connectivity and apps that ask it act
 /// offline, whitelisted or not.
+///
+/// avahi-daemon answers for `.local` names and finds printers and other
+/// devices on the network with mDNS, where systemd-resolved does not.
 pub const ESSENTIALS: &[(&str, u8, &str)] = &[
     ("/usr/lib/systemd/systemd-resolved", allow::DNS, "name lookups"),
     ("/usr/sbin/dnsmasq", allow::DNS, "name lookups"),
+    ("/usr/sbin/avahi-daemon", allow::DNS, "name lookups"),
     (
         "/usr/sbin/NetworkManager",
         allow::DHCP | allow::DNS | allow::CONNCHECK,

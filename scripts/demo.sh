@@ -317,6 +317,19 @@ else
     echo "  SKIP  FIFO sandbox: bwrap is not installed"
 fi
 
+# A chrooted program (as avahi-daemon is, in /etc/avahi): its mountinfo
+# leaves out the mount its own file is on, which once kept Phoswire from
+# naming it at all ("program not identified").
+mkdir -p "$WORK/jail"
+cp "$(readlink -f /usr/bin/python3)" "$WORK/jailed"
+in_scope unshare -r "$WORK/jailed" -c "import os, socket, encodings.idna   # the codec cannot be loaded after chroot
+os.chroot('$WORK/jail')
+try: socket.create_connection(('1.1.1.1', 443), 5)
+except OSError: pass" >/dev/null 2>&1
+sleep 0.5
+if "$BIN" blocked | grep -q -F -- "$WORK/jailed "; then echo "  PASS  chrooted program: blocked and named"
+else echo "  FAIL  chrooted program: not named in \`phoswire blocked\`"; "$BIN" blocked | sed 's/^/        /'; FAILED=1; fi
+
 # ICMP ping sockets, which any user may open where net.ipv4.ping_group_range
 # covers them. The README lists them as not covered; this shows how far
 # that goes on this kernel.

@@ -31,13 +31,22 @@ impl Mounts {
     }
 
     /// The table for the mount namespace of `proc` ("self" or a PID).
+    ///
+    /// A process's `mountinfo` lists only the mounts it can reach from its
+    /// root, so a chrooted one (avahi-daemon lives in `/etc/avahi`) leaves
+    /// out the mount its own program is on. Where the namespace is PID 1's,
+    /// whose root is the real one, its table is read from PID 1 instead.
     fn table(&mut self, proc: &str) -> Result<&HashMap<u64, u64>, String> {
         let ns = fs::metadata(format!("/proc/{proc}/ns/mnt"))
             .map_err(|e| format!("mount namespace of {proc}: {e}"))?
             .ino();
         if let std::collections::hash_map::Entry::Vacant(e) = self.by_ns.entry(ns) {
-            let text = fs::read_to_string(format!("/proc/{proc}/mountinfo"))
-                .map_err(|e| format!("mountinfo of {proc}: {e}"))?;
+            let source = match fs::metadata("/proc/1/ns/mnt") {
+                Ok(init) if init.ino() == ns => "1",
+                _ => proc,
+            };
+            let text = fs::read_to_string(format!("/proc/{source}/mountinfo"))
+                .map_err(|e| format!("mountinfo of {source}: {e}"))?;
             e.insert(parse_mountinfo(&text));
         }
         Ok(&self.by_ns[&ns])
